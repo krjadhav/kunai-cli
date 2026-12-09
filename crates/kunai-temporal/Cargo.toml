@@ -1,0 +1,9 @@
+[package]
+name = "kunai-temporal"
+description = "Durable Kunai agent sessions as Temporal workflows, with live state visualization"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+kunai-core = { path = "../kunai-core" }

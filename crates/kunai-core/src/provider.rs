@@ -1,0 +1,504 @@
+//! Model provider abstraction.
+//!
+//! One `Provider` trait, three implementations:
+//! - [`OpenAiProvider`] — Chat Completions API, works against local servers
+//!   (llama.cpp, vLLM, Ollama, LiteLLM) and remote OpenAI-compatible APIs.
+//! - [`AnthropicProvider`] — Messages API, works against Anthropic or any
+//!   Anthropic-compatible endpoint via `base_url`.
+//! - [`StubProvider`] — deterministic scripted provider for tests, demos,
+//!   benchmarks, and offline verification. Never touches the network.
+//!
+//! All providers retry transient failures (network errors, 429, 5xx) with
+//! exponential backoff, so an unattended loop survives flaky endpoints.
+
+use std::sync::Mutex;
+use std::time::Duration;
+
+use anyhow::Result;
+use async_trait::async_trait;
+use serde_json::{json, Value};
+
+/// A message in the provider-neutral conversation transcript.
+///
+/// `tool_call_id`/`tool_calls` mirror the OpenAI shape; the Anthropic
+/// provider converts them to `tool_result`/`tool_use` blocks.
+#[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
+pub struct Message {
+    pub role: String,
+    pub content: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub tool_call_id: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub tool_calls: Option<Value>,
+}
+
+impl Message {
+    pub fn system(text: impl Into<String>) -> Self {
+        Self { role: "system".into(), content: text.into(), tool_call_id: None, tool_calls: None }
+    }
+    pub fn user(text: impl Into<String>) -> Self {
+        Self { role: "user".into(), content: text.into(), tool_call_id: None, tool_calls: None }
+    }
+    pub fn assistant(text: impl Into<String>) -> Self {
+        Self { role: "assistant".into(), content: text.into(), tool_call_id: None, tool_calls: None }
+    }
+    pub fn assistant_tools(text: impl Into<String>, tool_calls: Value) -> Self {
+        Self { role: "assistant".into(), content: text.into(), tool_call_id: None, tool_calls: Some(tool_calls) }
+    }
+    pub fn tool(id: &str, name: &str, result: &str) -> Self {
+        // Providers see the tool name in `content`; the id links the result.
+        let _ = name;
+        Self {
+            role: "tool".into(),
+            content: result.into(),
+            tool_call_id: Some(id.into()),
+            tool_calls: None,
+        }
+    }
+}
+
+/// A tool call the model requested.
+#[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
+pub struct ToolCall {
+    pub id: String,
+    pub name: String,
+    /// Arguments as a raw JSON string (models sometimes emit invalid JSON;
+    /// the agent loop handles that gracefully).
+    pub arguments: String,
+}
+
+/// The model's reply: optional text plus zero or more tool calls.
+#[derive(Debug, Clone, Default)]
+pub struct Reply {
+    pub text: String,
+    pub tool_calls: Vec<ToolCall>,
+    /// Provider-reported usage, when available (prompt/completion chars as
+    /// reported; exact fields vary by provider).
+    pub usage: Option<Value>,
+}
+
+#[async_trait]
+pub trait Provider: Send + Sync {
+    fn name(&self) -> &str;
+    fn model(&self) -> &str;
+    async fn complete(&self, messages: &[Message], tools: &[Value]) -> Result<Reply>;
+}
+
+enum Attempt {
+    Done(Reply),
+    Retry(anyhow::Error),
+    Fatal(anyhow::Error),
+}
+
+async fn with_retries<F, Fut>(attempts: u32, f: F) -> Result<Reply>
+where
+    F: Fn() -> Fut,
+    Fut: std::future::Future<Output = Attempt>,
+{
+    let mut delay = Duration::from_millis(500);
+    let mut last: Option<anyhow::Error> = None;
+    for i in 0..attempts {
+        match f().await {
+            Attempt::Done(r) => return Ok(r),
+            Attempt::Fatal(e) => return Err(e),
+            Attempt::Retry(e) => {
+                last = Some(e);
+                if i + 1 < attempts {
+                    tokio::time::sleep(delay).await;
+                    delay *= 2;
+                }
+            }
+        }
+    }
+    Err(last.expect("at least one attempt"))
+}
+
+// ---------------------------------------------------------------- OpenAI --
+
+pub struct OpenAiProvider {
+    pub base_url: String,
+    pub api_key: String,
+    pub model: String,
+    pub client: reqwest::Client,
+}
+
+impl OpenAiProvider {
+    pub fn new(base_url: impl Into<String>, api_key: impl Into<String>, model: impl Into<String>) -> Self {
+        Self {
+            base_url: base_url.into().trim_end_matches('/').to_string(),
+            api_key: api_key.into(),
+            model: model.into(),
+            client: reqwest::Client::builder()
+                .timeout(Duration::from_secs(300))
+                .build()
+                .expect("reqwest client"),
+        }
+    }
+}
+
+#[async_trait]
+impl Provider for OpenAiProvider {
+    fn name(&self) -> &str {
+        "openai"
+    }
+    fn model(&self) -> &str {
+        &self.model
+    }
+
+    async fn complete(&self, messages: &[Message], tools: &[Value]) -> Result<Reply> {
+        let body = json!({
+            "model": self.model,
+            "messages": messages,
+            "tools": tools,
+            "tool_choice": "auto",
+        });
+        with_retries(4, || async {
+            let resp = match self
+                .client
+                .post(format!("{}/chat/completions", self.base_url))
+                .bearer_auth(&self.api_key)
+                .json(&body)
+                .send()
+                .await
+            {
+                Ok(r) => r,
+                Err(e) => return Attempt::Retry(anyhow::anyhow!("openai: request failed: {e}")),
+            };
+            let status = resp.status();
+            if status.is_client_error() && status != reqwest::StatusCode::TOO_MANY_REQUESTS {
+                let val: Value = resp.json().await.unwrap_or_else(|_| json!({}));
+                return Attempt::Fatal(anyhow::anyhow!("openai: HTTP {status}: {val}"));
+            }
+            let val: Value = match resp.json().await {
+                Ok(v) => v,
+                Err(e) => return Attempt::Retry(anyhow::anyhow!("openai: invalid JSON: {e}")),
+            };
+            if !status.is_success() {
+                return Attempt::Retry(anyhow::anyhow!("openai: HTTP {status}: {val}"));
+            }
+            let choice = val["choices"][0].clone();
+            let mut reply = Reply::default();
+            reply.text = choice["message"]["content"]
+                .as_str()
+                .unwrap_or_default()
+                .to_string();
+            if let Some(calls) = choice["message"]["tool_calls"].as_array() {
+                for c in calls {
+                    reply.tool_calls.push(ToolCall {
+                        id: c["id"].as_str().unwrap_or_default().to_string(),
+                        name: c["function"]["name"].as_str().unwrap_or_default().to_string(),
+                        arguments: c["function"]["arguments"].to_string(),
+                    });
+                }
+            }
+            reply.usage = val.get("usage").cloned();
+            Attempt::Done(reply)
+        })
+        .await
+    }
+}
+
+// ------------------------------------------------------------- Anthropic --
+
+/// Convert provider-neutral messages to Anthropic's shape: system extracted
+/// by the caller, tool results as `tool_result` blocks, assistant tool calls
+/// as `tool_use` blocks. Pure so it can be unit-tested without a server.
+pub fn anthropic_messages(messages: &[Message]) -> Vec<Value> {
+    messages
+        .iter()
+        .filter(|m| m.role != "system")
+        .map(|m| match m.role.as_str() {
+            "tool" => json!({
+                "role": "user",
+                "content": [{
+                    "type": "tool_result",
+                    "tool_use_id": m.tool_call_id,
+                    "content": m.content,
+                }]
+            }),
+            "assistant" => {
+                let mut blocks = Vec::new();
+                if !m.content.is_empty() {
+                    blocks.push(json!({ "type": "text", "text": m.content }));
+                }
+                if let Some(calls) = &m.tool_calls {
+                    for c in calls.as_array().cloned().unwrap_or_default() {
+                        let input: Value =
+                            serde_json::from_str(c["function"]["arguments"].as_str().unwrap_or("{}"))
+                                .unwrap_or_else(|_| json!({}));
+                        blocks.push(json!({
+                            "type": "tool_use",
+                            "id": c["id"],
+                            "name": c["function"]["name"],
+                            "input": input,
+                        }));
+                    }
+                }
+                json!({ "role": "assistant", "content": blocks })
+            }
+            role => json!({ "role": role, "content": m.content }),
+        })
+        .collect()
+}
+
+pub struct AnthropicProvider {
+    pub base_url: String,
+    pub api_key: String,
+    pub model: String,
+    pub client: reqwest::Client,
+}
+
+impl AnthropicProvider {
+    pub fn new(base_url: impl Into<String>, api_key: impl Into<String>, model: impl Into<String>) -> Self {
+        Self {
+            base_url: base_url.into().trim_end_matches('/').to_string(),
+            api_key: api_key.into(),
+            model: model.into(),
+            client: reqwest::Client::builder()
+                .timeout(Duration::from_secs(300))
+                .build()
+                .expect("reqwest client"),
+        }
+    }
+}
+
+#[async_trait]
+impl Provider for AnthropicProvider {
+    fn name(&self) -> &str {
+        "anthropic"
+    }
+    fn model(&self) -> &str {
+        &self.model
+    }
+
+    async fn complete(&self, messages: &[Message], tools: &[Value]) -> Result<Reply> {
+        let system: String = messages
+            .iter()
+            .filter(|m| m.role == "system")
+            .map(|m| m.content.as_str())
+            .collect::<Vec<_>>()
+            .join("\n");
+        let anthropic_msgs = anthropic_messages(messages);
+        let anthropic_tools: Vec<Value> = tools
+            .iter()
+            .map(|t| {
+                json!({
+                    "name": t["function"]["name"],
+                    "description": t["function"]["description"],
+                    "input_schema": t["function"]["parameters"],
+                })
+            })
+            .collect();
+        let body = json!({
+            "model": self.model,
+            "max_tokens": 8192,
+            "system": system,
+            "messages": anthropic_msgs,
+            "tools": anthropic_tools,
+        });
+        with_retries(4, || async {
+            let resp = match self
+                .client
+                .post(format!("{}/v1/messages", self.base_url))
+                .header("x-api-key", &self.api_key)
+                .header("anthropic-version", "2023-06-01")
+                .json(&body)
+                .send()
+                .await
+            {
+                Ok(r) => r,
+                Err(e) => return Attempt::Retry(anyhow::anyhow!("anthropic: request failed: {e}")),
+            };
+            let status = resp.status();
+            if status.is_client_error() && status != reqwest::StatusCode::TOO_MANY_REQUESTS {
+                let val: Value = resp.json().await.unwrap_or_else(|_| json!({}));
+                return Attempt::Fatal(anyhow::anyhow!("anthropic: HTTP {status}: {val}"));
+            }
+            let val: Value = match resp.json().await {
+                Ok(v) => v,
+                Err(e) => return Attempt::Retry(anyhow::anyhow!("anthropic: invalid JSON: {e}")),
+            };
+            if !status.is_success() {
+                return Attempt::Retry(anyhow::anyhow!("anthropic: HTTP {status}: {val}"));
+            }
+            let mut reply = Reply::default();
+            for block in val["content"].as_array().cloned().unwrap_or_default() {
+                match block["type"].as_str().unwrap_or("") {
+                    "text" => {
+                        reply.text.push_str(block["text"].as_str().unwrap_or_default());
+                        reply.text.push('\n');
+                    }
+                    "tool_use" => {
+                        reply.tool_calls.push(ToolCall {
+                            id: block["id"].as_str().unwrap_or_default().to_string(),
+                            name: block["name"].as_str().unwrap_or_default().to_string(),
+                            arguments: block["input"].to_string(),
+                        });
+                    }
+                    _ => {}
+                }
+            }
+            reply.usage = val.get("usage").cloned();
+            Attempt::Done(reply)
+        })
+        .await
+    }
+}
+
+// ------------------------------------------------------------------ Stub --
+
+/// A pre-programmed turn: fixed text plus tool calls (or a pending error).
+#[derive(Debug, Clone)]
+pub enum StubTurn {
+    Reply { text: String, tool_calls: Vec<(String, String)> },
+    Fail(String),
+}
+
+/// Deterministic provider. Each `complete` pops the next scripted turn.
+/// If the script runs out, the provider emits `finish` with a summary.
+pub struct StubProvider {
+    pub model: String,
+    script: Mutex<std::collections::VecDeque<StubTurn>>,
+    pub calls: Mutex<usize>,
+}
+
+impl StubProvider {
+    pub fn new(script: Vec<StubTurn>) -> Self {
+        Self {
+            model: "stub".into(),
+            script: Mutex::new(script.into()),
+            calls: Mutex::new(0),
+        }
+    }
+
+    pub fn request_count(&self) -> usize {
+        *self.calls.lock().unwrap()
+    }
+}
+
+#[async_trait]
+impl Provider for StubProvider {
+    fn name(&self) -> &str {
+        "stub"
+    }
+    fn model(&self) -> &str {
+        &self.model
+    }
+
+    async fn complete(&self, _messages: &[Message], _tools: &[Value]) -> Result<Reply> {
+        *self.calls.lock().unwrap() += 1;
+        let turn = self.script.lock().unwrap().pop_front();
+        match turn {
+            Some(StubTurn::Fail(msg)) => anyhow::bail!("stub failure: {msg}"),
+            Some(StubTurn::Reply { text, tool_calls }) => Ok(Reply {
+                text,
+                tool_calls: tool_calls
+                    .into_iter()
+                    .enumerate()
+                    .map(|(i, (name, args))| ToolCall {
+                        id: format!("stub-{i}"),
+                        name,
+                        arguments: args,
+                    })
+                    .collect(),
+                usage: None,
+            }),
+            None => Ok(Reply {
+                text: "Script exhausted; finishing.".into(),
+                tool_calls: vec![ToolCall {
+                    id: "stub-final".into(),
+                    name: "finish".into(),
+                    arguments: r#"{"summary":"script exhausted"}"#.into(),
+                }],
+                usage: None,
+            }),
+        }
+    }
+}
+
+// ----------------------------------------------------------------- tests --
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn stub_provider_pops_turns_and_finishes() {
+        let p = StubProvider::new(vec![
+            StubTurn::Reply {
+                text: "reading".into(),
+                tool_calls: vec![("read_file".into(), r#"{"path":"a.txt"}"#.into())],
+            },
+            StubTurn::Fail("boom".to_string()),
+        ]);
+        let tools = vec![];
+        let r1 = p.complete(&[Message::user("hi")], &tools).await.unwrap();
+        assert_eq!(r1.tool_calls[0].name, "read_file");
+        assert!(p.complete(&[Message::user("hi")], &tools).await.is_err());
+        let r3 = p.complete(&[Message::user("hi")], &tools).await.unwrap();
+        assert_eq!(r3.tool_calls[0].name, "finish");
+        assert_eq!(p.request_count(), 3);
+    }
+
+    #[tokio::test]
+    async fn openai_parses_tool_calls() {
+        let mut server = mockito::Server::new_async().await;
+        let url = server.url();
+        server
+            .mock("POST", "/chat/completions")
+            .with_status(200)
+            .with_body(
+                r#"{"choices":[{"message":{"content":"ok","tool_calls":[{"id":"c1","function":{"name":"write_file","arguments":"{\"path\":\"x\"}"}}]}}],"usage":{"total_tokens":42}}"#,
+            )
+            .create_async()
+            .await;
+        let p = OpenAiProvider::new(url, "key", "m");
+        let r = p.complete(&[Message::user("u")], &[]).await.unwrap();
+        assert_eq!(r.tool_calls[0].name, "write_file");
+        assert_eq!(r.usage.unwrap()["total_tokens"], 42);
+    }
+
+    #[tokio::test]
+    async fn anthropic_parses_content_blocks() {
+        let mut server = mockito::Server::new_async().await;
+        let url = server.url();
+        let _m = server
+            .mock("POST", "/v1/messages")
+            .with_status(200)
+            .with_body(
+                r#"{"content":[{"type":"text","text":"done"},{"type":"tool_use","id":"t1","name":"finish","input":{"summary":"ok"}}]}"#,
+            )
+            .create_async()
+            .await;
+        let p = AnthropicProvider::new(url, "key", "m");
+        let r = p
+            .complete(&[Message::system("sys"), Message::user("do it")], &[])
+            .await
+            .unwrap();
+        assert_eq!(r.tool_calls[0].name, "finish");
+        assert!(r.text.contains("done"));
+    }
+
+    #[test]
+    fn anthropic_message_conversion() {
+        let msgs = vec![
+            Message::system("sys"),
+            Message::user("do it"),
+            Message::assistant_tools(
+                "working",
+                json!([{"id": "t1", "type": "function",
+                    "function": {"name": "read_file", "arguments": "{\"path\":\"a\"}"}}]),
+            ),
+            Message::tool("t1", "read_file", "contents here"),
+        ];
+        let out = anthropic_messages(&msgs);
+        assert_eq!(out[0], json!({"role": "user", "content": "do it"}));
+        let asst = &out[1];
+        assert_eq!(asst["content"][0]["type"], "text");
+        assert_eq!(asst["content"][1]["type"], "tool_use");
+        assert_eq!(asst["content"][1]["input"], json!({"path": "a"}));
+        let result = &out[2];
+        assert_eq!(result["content"][0]["type"], "tool_result");
+        assert_eq!(result["content"][0]["tool_use_id"], "t1");
+    }
+}

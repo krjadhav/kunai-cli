@@ -1,0 +1,9 @@
+[package]
+name = "kunai-gpui"
+description = "Native GPUI window front-end for the Kunai coding harness"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+kunai-core = { path = "../kunai-core" }

@@ -1,0 +1,5 @@
+/target
+/.kunai
+.DS_Store
+.local/.DS_Store
+*.log

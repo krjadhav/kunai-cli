@@ -400,7 +400,7 @@ async fn main() -> Result<()> {
     let args = Args::parse();
 
     if args.headless {
-        // Engine without a window: same binary, prospero-style.
+        // Engine without a window: same binary.
         let prompt = match (&args.prompt, args.script_demo) {
             (Some(p), _) => p.clone(),
             (None, true) => "run the scripted demo".into(),

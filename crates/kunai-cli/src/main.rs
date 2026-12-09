@@ -1,4 +1,4 @@
-//! Headless Kunai engine, prospero-style: one binary that runs the agent
+//! Headless Kunai engine: one binary that runs the agent
 //! loop in any terminal, over ssh, or in the background — no window needed.
 //!
 //! Examples:

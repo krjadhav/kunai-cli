@@ -1,6 +1,6 @@
 # Kunai
 
-Kunai is a native Rust coding harness in the spirit of [skeeto/prospero](https://github.com/skeeto/prospero): one engine that speaks the OpenAI Chat Completions API and Anthropic's Messages API, local or remote, and drives a workspace through a tool loop. Three front-ends share that engine: a headless CLI (`kunai`), a native GPUI window (`kunai-gpui`), and durable sessions that run as Temporal workflows (`kunai-workflow`) and survive a crash mid-task. A benchmark suite measures what each interface costs in memory next to Claude Code, Codex, OpenCode, Pi, and Cursor.
+Kunai is a native Rust coding harness: one engine that speaks the OpenAI Chat Completions API and Anthropic's Messages API, local or remote, and drives a workspace through a tool loop. Three front-ends share that engine: a headless CLI (`kunai`), a native GPUI window (`kunai-gpui`), and durable sessions that run as Temporal workflows (`kunai-workflow`) and survive a crash mid-task. A benchmark suite measures what each interface costs in memory next to Claude Code, Codex, OpenCode, Pi, and Cursor.
 
 ## Status
 
@@ -69,7 +69,7 @@ Every front-end embeds the same engine. A provider adapter translates between th
                                                  └────────────────────┘
 ```
 
-The tool loop keeps plowing through errors, prospero-style: a failed tool call becomes an error result the model can see and recover from, not a crash.
+The tool loop keeps plowing through errors: a failed tool call becomes an error result the model can see and recover from, not a crash.
 
 ## Providers
 

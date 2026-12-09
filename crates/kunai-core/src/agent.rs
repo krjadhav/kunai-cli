@@ -1,6 +1,6 @@
 //! The tool loop: provider request -> execute tool calls -> feed results back,
 //! until the model calls `finish`, replies without tools, or the turn budget
-//! runs out. Designed to keep plowing through errors, prospero-style: a bad
+//! runs out. Designed to keep plowing through errors: a bad
 //! tool call becomes an error result the model can see and recover from.
 
 use std::path::Path;

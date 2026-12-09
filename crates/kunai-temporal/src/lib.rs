@@ -7,13 +7,14 @@
 //! exposes the live transcript to the visualization server in `main.rs`.
 
 use std::path::PathBuf;
+use std::sync::Arc;
 use std::time::Duration;
 
 use serde::{Deserialize, Serialize};
+use temporalio_common::RetryPolicy;
 use temporalio_macros::{activities, workflow, workflow_methods};
 use temporalio_sdk::{
-    ActivityOptions, RetryPolicy, SyncWorkflowContext, WorkflowContext, WorkflowContextView,
-    WorkflowResult,
+    ActivityOptions, SyncWorkflowContext, WorkflowContext, WorkflowContextView, WorkflowResult,
     activities::{ActivityContext, ActivityError},
 };
 
@@ -115,6 +116,11 @@ pub struct ProviderTurnInput {
     pub config: ProviderConfig,
     pub messages: Vec<Message>,
     pub tool_schemas: Vec<serde_json::Value>,
+    /// Which scripted stub turn to return. The stub has no instance state
+    /// across activities (each activity execution is independent), so the
+    /// workflow passes the deterministic turn index — replay-safe, and the
+    /// recorded activity input makes the history self-explanatory.
+    pub stub_index: usize,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -155,27 +161,30 @@ impl KunaiActivities {
     // Read-only tools (read_file, list_dir, grep) are naturally safe.
     #[activity]
     pub async fn provider_turn(
-        &self,
+        self: Arc<Self>,
         _ctx: ActivityContext,
         input: ProviderTurnInput,
     ) -> Result<ProviderTurnOutput, ActivityError> {
-        let provider = build_provider(&input.config).map_err(ActivityError::anyhow)?;
-        let reply = provider
-            .complete(&input.messages, &input.tool_schemas)
-            .await
-            .map_err(ActivityError::anyhow)?;
+        let reply = if input.config.kind == "stub" {
+            // Durable mode: each activity execution is independent, so the
+            // scripted turn is selected by index (carried in the recorded
+            // input) instead of provider instance state.
+            StubProvider::new(input.config.stub_script.clone()).turn_reply(input.stub_index)?
+        } else {
+            let provider = build_provider(&input.config)?;
+            provider.complete(&input.messages, &input.tool_schemas).await?
+        };
         Ok(ProviderTurnOutput { text: reply.text, tool_calls: reply.tool_calls })
     }
 
     #[activity]
     pub async fn run_tool(
-        &self,
+        self: Arc<Self>,
         _ctx: ActivityContext,
         input: RunToolInput,
     ) -> Result<RunToolOutput, ActivityError> {
-        let ws = Workspace::new(&input.root).map_err(ActivityError::anyhow)?;
-        let args: serde_json::Value =
-            serde_json::from_str(&input.arguments).map_err(ActivityError::anyhow)?;
+        let ws = Workspace::new(&input.root)?;
+        let args: serde_json::Value = serde_json::from_str(&input.arguments)?;
 
         if let Some(short) = idempotent_shortcut(&ws, &input.name, &args).await {
             return Ok(RunToolOutput {
@@ -282,7 +291,7 @@ pub struct KunaiSessionWorkflow {
 #[workflow_methods]
 impl KunaiSessionWorkflow {
     #[init]
-    pub fn new(input: SessionInput, _ctx: &WorkflowContext) -> Self {
+    pub fn new(_ctx: &WorkflowContextView, input: SessionInput) -> Self {
         Self {
             messages: vec![Message::system(SYSTEM_PROMPT), Message::user(input.prompt.clone())],
             status: "starting".into(),
@@ -298,116 +307,124 @@ impl KunaiSessionWorkflow {
     }
 
     #[run(name = "kunai_session")]
-    pub async fn run(&mut self, ctx: &mut WorkflowContext<Self>) -> WorkflowResult<SessionResult> {
-        let schemas = tools::builtin_schemas(self.input.allow_bash);
+    pub async fn run(ctx: &mut WorkflowContext<Self>) -> WorkflowResult<SessionResult> {
+        let (allow_bash, max_turns) = ctx.state(|s| (s.input.allow_bash, s.input.max_turns));
+        let schemas = tools::builtin_schemas(allow_bash);
         let activity_timeout = Duration::from_secs(300);
-        let provider_retry = RetryPolicy {
-            initial_interval: Duration::from_secs(1),
-            backoff_coefficient: 2.0,
-            maximum_interval: Some(Duration::from_secs(30)),
-            maximum_attempts: Some(3),
-            non_retryable_error_types: vec![],
-        };
+        let provider_retry = RetryPolicy::builder()
+            .initial_interval(Duration::from_secs(1))
+            .maximum_interval(Duration::from_secs(30))
+            .maximum_attempts(3)
+            .build();
         // Tool activities are not retried by Temporal: failures are data for
         // the model (it sees the error and recovers), and redelivery of
         // side effects needs the idempotency path rather than blind retries.
-        let tool_retry = RetryPolicy {
-            initial_interval: Duration::from_secs(1),
-            backoff_coefficient: 1.0,
-            maximum_interval: None,
-            maximum_attempts: Some(1),
-            non_retryable_error_types: vec![],
-        };
+        let tool_retry = RetryPolicy::builder().maximum_attempts(1).build();
 
-        for turn in 1..=self.input.max_turns {
-            self.turns = turn;
-            self.status = format!("turn {turn}: waiting for provider");
+        for turn in 1..=max_turns {
+            ctx.state_mut(|s| {
+                s.turns = turn;
+                s.status = format!("turn {turn}: waiting for provider");
+            });
             let out = ctx
                 .execute_activity(
                     KunaiActivities::provider_turn,
                     ProviderTurnInput {
-                        config: self.input.provider.clone(),
-                        messages: self.messages.clone(),
+                        config: ctx.state(|s| s.input.provider.clone()),
+                        messages: ctx.state(|s| s.messages.clone()),
                         tool_schemas: schemas.clone(),
+                        stub_index: turn - 1,
                     },
-                    ActivityOptions::start_to_close_timeout(activity_timeout)
-                        .retry_policy(provider_retry.clone()),
+                    ActivityOptions::with_start_to_close_timeout(activity_timeout)
+                        .retry_policy(provider_retry.clone())
+                        .build(),
                 )
                 .await?;
-            self.provider_requests += 1;
-            self.status = format!("turn {turn}: provider replied");
+            ctx.state_mut(|s| {
+                s.provider_requests += 1;
+                s.status = format!("turn {turn}: provider replied");
+            });
 
             let call_value = serde_json::json!(out.tool_calls.iter().map(|c| serde_json::json!({
                     "id": c.id,
                     "type": "function",
                     "function": { "name": c.name, "arguments": c.arguments }
                 })).collect::<Vec<_>>());
-            self.messages.push(Message::assistant_tools(out.text.clone(), call_value));
+            ctx.state_mut(|s| s.messages.push(Message::assistant_tools(out.text.clone(), call_value)));
 
             for (i, call) in out.tool_calls.iter().enumerate() {
-                self.status = format!("turn {turn}: running {}", call.name);
+                ctx.state_mut(|s| s.status = format!("turn {turn}: running {}", call.name));
                 let res = ctx
                     .execute_activity(
                         KunaiActivities::run_tool,
                         RunToolInput {
-                            root: self.input.root.clone(),
-                            allow_bash: self.input.allow_bash,
+                            root: ctx.state(|s| s.input.root.clone()),
+                            allow_bash,
                             id: call.id.clone(),
                             name: call.name.clone(),
                             arguments: call.arguments.clone(),
                         },
-                        ActivityOptions::start_to_close_timeout(Duration::from_secs(120))
+                        ActivityOptions::with_start_to_close_timeout(Duration::from_secs(120))
                             .retry_policy(tool_retry.clone())
                             // Stable id: replay and retries reference the same
                             // logical tool call, and history stays readable.
-                            .activity_id(format!("kunai-t{turn}-tool-{i}")),
+                            .activity_id(format!("kunai-t{turn}-tool-{i}"))
+                            .build(),
                     )
                     .await?;
-                self.tool_calls += 1;
-                if !res.ok {
-                    self.tool_errors += 1;
-                }
-                self.tool_log.push(ToolLogEntry {
-                    turn,
-                    name: res.name.clone(),
-                    arguments: call.arguments.clone(),
-                    result_preview: res.result.chars().take(200).collect(),
-                    ok: res.ok,
+                ctx.state_mut(|s| {
+                    s.tool_calls += 1;
+                    if !res.ok {
+                        s.tool_errors += 1;
+                    }
+                    s.tool_log.push(ToolLogEntry {
+                        turn,
+                        name: res.name.clone(),
+                        arguments: call.arguments.clone(),
+                        result_preview: res.result.chars().take(200).collect(),
+                        ok: res.ok,
+                    });
+                    s.messages.push(Message::tool(&res.id, &res.name, &res.result));
                 });
-                self.messages.push(Message::tool(&res.id, &res.name, &res.result));
             }
 
             if out.tool_calls.iter().any(|c| c.name == "finish") {
-                self.finished = true;
-                self.finish_summary = out
+                let summary = out
                     .tool_calls
                     .iter()
                     .find(|c| c.name == "finish")
                     .and_then(|c| serde_json::from_str::<serde_json::Value>(&c.arguments).ok())
                     .and_then(|v| v["summary"].as_str().map(str::to_string))
                     .unwrap_or_default();
-                self.status = "finished".into();
+                ctx.state_mut(|s| {
+                    s.finished = true;
+                    s.finish_summary = summary;
+                    s.status = "finished".into();
+                });
                 break;
             }
             if out.tool_calls.is_empty() {
                 // Model answered without acting; stop to avoid burning turns.
-                self.finished = true;
-                self.finish_summary = out.text.clone();
-                self.status = "finished (no tool calls)".into();
+                ctx.state_mut(|s| {
+                    s.finished = true;
+                    s.finish_summary = out.text.clone();
+                    s.status = "finished (no tool calls)".into();
+                });
                 break;
             }
         }
-        if !self.finished {
-            self.status = format!("stopped: turn budget {} exhausted", self.input.max_turns);
+        let done = ctx.state(|s| s.finished);
+        if !done {
+            ctx.state_mut(|s| s.status = format!("stopped: turn budget {} exhausted", max_turns));
         }
 
-        Ok(SessionResult {
-            turns: self.turns,
-            tool_calls: self.tool_calls,
-            tool_errors: self.tool_errors,
-            finished: self.finished,
-            finish_summary: self.finish_summary.clone(),
-        })
+        Ok(ctx.state(|s| SessionResult {
+            turns: s.turns,
+            tool_calls: s.tool_calls,
+            tool_errors: s.tool_errors,
+            finished: s.finished,
+            finish_summary: s.finish_summary.clone(),
+        }))
     }
 
     #[query]

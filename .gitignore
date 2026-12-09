@@ -1,5 +1,7 @@
 /target
 /.kunai
+bench/.work/
+bench/results/
 .DS_Store
 .local/.DS_Store
 *.log

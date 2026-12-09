@@ -14,7 +14,6 @@
 use std::path::PathBuf;
 use std::str::FromStr;
 use std::sync::Arc;
-use std::time::Duration;
 
 use anyhow::{Context, Result};
 use clap::{Parser, Subcommand};
@@ -147,9 +146,7 @@ async fn main() -> Result<()> {
         Cmd::Run { session } => {
             let client = connect(&args.server, &args.namespace).await?;
             let input = session_input(&session);
-            let worker = worker_for(&runtime, client.clone(), session.allow_bash)?;
-            let worker_task = tokio::spawn(async move { worker.run().await });
-
+            let mut worker = worker_for(&runtime, client.clone(), session.allow_bash)?;
             let wf_id = format!("kunai-{}", chrono::Utc::now().format("%Y%m%d-%H%M%S"));
             let handle = client
                 .start_workflow(
@@ -161,11 +158,15 @@ async fn main() -> Result<()> {
                 .context("start workflow")?;
             println!("started workflow {wf_id} on task queue {TASK_QUEUE}");
 
-            let result = handle
-                .get_result(WorkflowGetResultOptions::default())
-                .await
-                .context("workflow result")?;
-            worker_task.abort();
+            // The worker's run future is not Send, so it stays on this
+            // thread; the workflow result decides when we're done.
+            let result = tokio::select! {
+                res = handle.get_result(WorkflowGetResultOptions::default()) => res.context("workflow result")?,
+                worker_res = worker.run() => {
+                    worker_res.context("worker exited before workflow completed")?;
+                    unreachable!("worker stopped, but workflow still running");
+                }
+            };
             println!(
                 "finished={} turns={} tool_calls={} tool_errors={}",
                 result.finished, result.turns, result.tool_calls, result.tool_errors
@@ -183,7 +184,7 @@ async fn main() -> Result<()> {
         }
         Cmd::Status { id } => {
             let client = connect(&args.server, &args.namespace).await?;
-            let handle = client.get_workflow_handle::<KunaiSessionWorkflow>(id.clone(), None);
+            let handle = client.get_workflow_handle::<KunaiSessionWorkflow>(id.clone());
             let state = handle
                 .query(KunaiSessionWorkflow::state, (), WorkflowQueryOptions::default())
                 .await
@@ -264,14 +265,14 @@ async fn collect_state(server: &str, namespace: &str) -> Result<Vec<(String, Str
     let client = connect(server, namespace).await?;
     let mut stream = client.list_workflows(
         "WorkflowType='kunai_session'",
-        WorkflowListOptions::new().limit(20).build(),
+        WorkflowListOptions::builder().limit(20).build(),
     );
     use futures::StreamExt;
     let mut out = Vec::new();
     while let Some(Ok(exec)) = stream.next().await {
-        let id = exec.info.workflow_id.clone();
-        let lifecycle = format!("{:?}", exec.info.status);
-        let handle = client.get_workflow_handle::<KunaiSessionWorkflow>(id.clone(), None);
+        let id = exec.id().to_string();
+        let lifecycle = format!("{:?}", exec.status());
+        let handle = client.get_workflow_handle::<KunaiSessionWorkflow>(id.clone());
         let state = handle
             .query(KunaiSessionWorkflow::state, (), WorkflowQueryOptions::default())
             .await
@@ -282,7 +283,42 @@ async fn collect_state(server: &str, namespace: &str) -> Result<Vec<(String, Str
 }
 
 async fn serve(server: String, namespace: String, port: u16) -> Result<()> {
-    let state = Arc::new((server, namespace));
+    // Queries are served by a live worker, so the visualization hosts one:
+    // without a poller on the task queue, the server refuses state queries
+    // for these workflows.
+    {
+        let server = server.clone();
+        let namespace = namespace.clone();
+        std::thread::spawn(move || {
+            let rt = match tokio::runtime::Runtime::new() {
+                Ok(rt) => rt,
+                Err(e) => {
+                    eprintln!("viz worker: tokio runtime: {e}");
+                    return;
+                }
+            };
+            rt.block_on(async move {
+                let runtime = match Runtime::from_current_tokio(Default::default()) {
+                    Ok(r) => r,
+                    Err(e) => {
+                        eprintln!("viz worker: runtime: {e}");
+                        return;
+                    }
+                };
+                let Ok(client) = connect(&server, &namespace).await else {
+                    eprintln!("viz worker: cannot reach {server}");
+                    return;
+                };
+                let Ok(mut worker) = worker_for(&runtime, client, false) else {
+                    eprintln!("viz worker: failed to create worker");
+                    return;
+                };
+                eprintln!("viz worker: polling task queue {TASK_QUEUE}");
+                let _ = worker.run().await;
+            });
+        });
+    }
+    let state = Arc::new((server, namespace.clone()));
     let app = axum::Router::new().route(
         "/",
         axum::routing::get(move || {

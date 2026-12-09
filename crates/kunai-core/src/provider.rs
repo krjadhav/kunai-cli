@@ -388,6 +388,40 @@ impl StubProvider {
     pub fn request_count(&self) -> usize {
         *self.calls.lock().unwrap()
     }
+
+    /// Reply for one specific scripted turn, without consuming instance
+    /// state. Used by durable front-ends where each provider request is a
+    /// fresh activity execution; the turn index travels in the input so the
+    /// history record is self-contained. Out-of-range indexes produce the
+    /// automatic `finish` turn, mirroring `complete`.
+    pub fn turn_reply(&self, index: usize) -> Result<Reply> {
+        let script = self.script.lock().unwrap();
+        match script.get(index) {
+            Some(StubTurn::Fail(msg)) => anyhow::bail!("stub failure: {msg}"),
+            Some(StubTurn::Reply { text, tool_calls }) => Ok(Reply {
+                text: text.clone(),
+                tool_calls: tool_calls
+                    .iter()
+                    .enumerate()
+                    .map(|(i, (name, args))| ToolCall {
+                        id: format!("stub-{index}-{i}"),
+                        name: name.clone(),
+                        arguments: args.clone(),
+                    })
+                    .collect(),
+                usage: None,
+            }),
+            None => Ok(Reply {
+                text: "Script exhausted; finishing.".into(),
+                tool_calls: vec![ToolCall {
+                    id: "stub-final".into(),
+                    name: "finish".into(),
+                    arguments: r#"{"summary":"script exhausted"}"#.into(),
+                }],
+                usage: None,
+            }),
+        }
+    }
 }
 
 #[async_trait]

@@ -152,6 +152,9 @@ impl Provider for OpenAiProvider {
             "tools": tools,
             "tool_choice": "auto",
         });
+        if std::env::var_os("KUNAI_DEBUG").is_some() {
+            eprintln!("[kunai debug] openai request: {body}");
+        }
         with_retries(4, || async {
             let resp = match self
                 .client
@@ -177,17 +180,28 @@ impl Provider for OpenAiProvider {
                 return Attempt::Retry(anyhow::anyhow!("openai: HTTP {status}: {val}"));
             }
             let choice = val["choices"][0].clone();
+            let msg = &choice["message"];
             let mut reply = Reply::default();
-            reply.text = choice["message"]["content"]
+            // Some local servers populate reasoning fields instead of content.
+            reply.text = msg["content"]
                 .as_str()
-                .unwrap_or_default()
-                .to_string();
+                .map(str::to_string)
+                .filter(|s| !s.is_empty())
+                .or_else(|| msg["reasoning_content"].as_str().map(str::to_string))
+                .or_else(|| msg["reasoning"].as_str().map(str::to_string))
+                .unwrap_or_default();
             if let Some(calls) = choice["message"]["tool_calls"].as_array() {
                 for c in calls {
+                    let args = &c["function"]["arguments"];
                     reply.tool_calls.push(ToolCall {
                         id: c["id"].as_str().unwrap_or_default().to_string(),
                         name: c["function"]["name"].as_str().unwrap_or_default().to_string(),
-                        arguments: c["function"]["arguments"].to_string(),
+                        // OpenAI: string holding JSON. Some local servers
+                        // (e.g. Ollama) already decode it to an object.
+                        arguments: match args {
+                            Value::String(s) => s.clone(),
+                            other => other.to_string(),
+                        },
                     });
                 }
             }

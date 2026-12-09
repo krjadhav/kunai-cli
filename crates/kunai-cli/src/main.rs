@@ -110,7 +110,7 @@ async fn main() -> Result<()> {
                 .clone()
                 .or_else(|| std::env::var("KUNAI_API_KEY").ok())
                 .or_else(|| std::env::var("OPENAI_API_KEY").ok())
-                .context("openai provider needs --api-key or OPENAI_API_KEY")?;
+                .unwrap_or_default(); // local servers like Ollama ignore auth
             let model = args.model.clone().context("openai provider needs --model")?;
             Arc::new(OpenAiProvider::new(base_url, api_key, model))
         }
@@ -125,7 +125,7 @@ async fn main() -> Result<()> {
                 .clone()
                 .or_else(|| std::env::var("KUNAI_API_KEY").ok())
                 .or_else(|| std::env::var("ANTHROPIC_API_KEY").ok())
-                .context("anthropic provider needs --api-key or ANTHROPIC_API_KEY")?;
+                .unwrap_or_default(); // local Anthropic-compatible servers ignore auth
             let model = args.model.clone().context("anthropic provider needs --model")?;
             Arc::new(AnthropicProvider::new(base_url, api_key, model))
         }

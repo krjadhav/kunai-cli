@@ -362,7 +362,7 @@ impl Provider for AnthropicProvider {
 // ------------------------------------------------------------------ Stub --
 
 /// A pre-programmed turn: fixed text plus tool calls (or a pending error).
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
 pub enum StubTurn {
     Reply { text: String, tool_calls: Vec<(String, String)> },
     Fail(String),

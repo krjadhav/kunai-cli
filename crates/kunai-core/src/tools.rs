@@ -138,7 +138,7 @@ impl Tool for WriteFile {
         })
     }
     async fn run(&self, ctx: &ToolCtx, args: &Value) -> Result<String> {
-        let path = ctx.ws.resolve(arg(args, "path")?)?;
+        let path = ctx.ws.resolve_for_write(arg(args, "path")?)?;
         if let Some(parent) = path.parent() {
             tokio::fs::create_dir_all(parent).await?;
         }

@@ -61,6 +61,38 @@ impl Workspace {
         }
         Ok(canon)
     }
+
+    /// Resolve a path for writing: like [`resolve`], but also walks up to
+    /// the deepest existing ancestor and canonicalizes it, so a symlinked
+    /// directory inside the root cannot redirect the write outside.
+    pub fn resolve_for_write(&self, path: &str) -> Result<PathBuf> {
+        let p = self.resolve(path)?;
+        let mut probe = p.as_path();
+        let mut tail = Vec::new();
+        loop {
+            if let Ok(canon) = std::fs::canonicalize(probe) {
+                if !canon.starts_with(&self.root) {
+                    bail!("path escapes workspace root via symlink: {path}");
+                }
+                let mut full = canon;
+                for comp in tail.into_iter().rev() {
+                    full.push(comp);
+                }
+                return Ok(full);
+            }
+            match probe.parent() {
+                Some(parent) => {
+                    tail.push(
+                        probe
+                            .file_name()
+                            .ok_or_else(|| anyhow::anyhow!("invalid path: {path}"))?,
+                    );
+                    probe = parent;
+                }
+                None => bail!("path escapes workspace root: {path}"),
+            }
+        }
+    }
 }
 
 #[cfg(test)]
@@ -90,5 +122,29 @@ mod tests {
         }
         let ws = Workspace::new(tmp.path()).unwrap();
         assert!(ws.resolve_existing("link/secret").is_err());
+    }
+
+    #[test]
+    fn write_cannot_escape_through_symlinked_parent() {
+        let tmp = tempfile::tempdir().unwrap();
+        let outside = tempfile::tempdir().unwrap();
+        #[cfg(unix)]
+        {
+            std::os::unix::fs::symlink(outside.path(), tmp.path().join("outlink")).unwrap();
+            std::os::unix::fs::create_dir_all(tmp.path().join("nested")).unwrap();
+            std::os::unix::fs::symlink(
+                outside.path(),
+                tmp.path().join("nested/outlink2"),
+            )
+            .unwrap();
+        }
+        let ws = Workspace::new(tmp.path()).unwrap();
+        assert!(ws.resolve_for_write("outlink/evil.txt").is_err());
+        assert!(ws.resolve_for_write("nested/outlink2/evil.txt").is_err());
+        // Benign writes still work.
+        let p = ws.resolve_for_write("a/b.txt").unwrap();
+        std::fs::create_dir_all(p.parent().unwrap()).unwrap();
+        std::fs::write(&p, "x").unwrap();
+        assert!(ws.resolve_for_write("a/b.txt").is_ok());
     }
 }

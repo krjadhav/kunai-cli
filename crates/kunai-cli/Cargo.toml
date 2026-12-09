@@ -1,0 +1,17 @@
+[package]
+name = "kunai-cli"
+description = "Headless CLI front-end for the Kunai coding harness engine"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[[bin]]
+name = "kunai"
+path = "src/main.rs"
+
+[dependencies]
+anyhow = "1"
+clap = { version = "4", features = ["derive"] }
+kunai-core = { path = "../kunai-core" }
+serde_json = "1"
+tokio = { version = "1", features = ["rt-multi-thread", "macros", "sync"] }

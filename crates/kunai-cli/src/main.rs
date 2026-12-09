@@ -1,0 +1,192 @@
+//! Headless Kunai engine, prospero-style: one binary that runs the agent
+//! loop in any terminal, over ssh, or in the background — no window needed.
+//!
+//! Examples:
+//!   kunai --root . --provider stub --prompt "list the workspace" --script-demo
+//!   kunai --root . --provider openai --base-url http://localhost:11434/v1 \
+//!       --model gemma4:e2b --prompt "add a README to this project"
+//!   kunai --root . --provider anthropic --api-key $ANTHROPIC_API_KEY \
+//!       --model claude-sonnet-4-5 --prompt "fix the failing test" --allow-bash
+
+use std::path::PathBuf;
+use std::sync::Arc;
+
+use anyhow::{Context, Result};
+use clap::{Parser, ValueEnum};
+use kunai_core::agent::{Agent, Event};
+use kunai_core::provider::{AnthropicProvider, OpenAiProvider, Provider, StubProvider, StubTurn};
+use kunai_core::session::Session;
+
+#[derive(Parser)]
+#[command(name = "kunai", version, about = "Headless coding harness engine")]
+struct Args {
+    /// Session root: the workspace the agent may edit.
+    #[arg(long, default_value = ".")]
+    root: PathBuf,
+
+    /// Provider backend.
+    #[arg(long, value_enum, default_value_t = ProviderKind::Stub)]
+    provider: ProviderKind,
+
+    /// Base URL for openai/anthropic providers (local or remote endpoint).
+    #[arg(long)]
+    base_url: Option<String>,
+
+    /// Model name.
+    #[arg(long)]
+    model: Option<String>,
+
+    /// API key (or set KUNAI_API_KEY / OPENAI_API_KEY / ANTHROPIC_API_KEY).
+    #[arg(long)]
+    api_key: Option<String>,
+
+    /// Task for the agent.
+    #[arg(long)]
+    prompt: String,
+
+    /// Maximum provider round-trips.
+    #[arg(long, default_value_t = 16)]
+    max_turns: usize,
+
+    /// Enable the bash tool (off by default).
+    #[arg(long)]
+    allow_bash: bool,
+
+    /// Run a built-in scripted demo with the stub provider (no network).
+    #[arg(long)]
+    script_demo: bool,
+
+    /// Skip writing the session transcript under <root>/.kunai/sessions.
+    #[arg(long)]
+    no_session: bool,
+}
+
+#[derive(Clone, ValueEnum)]
+enum ProviderKind {
+    Stub,
+    Openai,
+    Anthropic,
+}
+
+fn demo_script() -> Vec<StubTurn> {
+    // A deterministic three-turn "session": explore, edit, verify, finish.
+    vec![
+        StubTurn::Reply {
+            text: "Let me look at the workspace first.".into(),
+            tool_calls: vec![("list_dir".into(), r#"{"path":"."}"#.into())],
+        },
+        StubTurn::Reply {
+            text: "I'll write a small module and verify it.".into(),
+            tool_calls: vec![
+                ("write_file".into(),
+                 r#"{"path":"hello.rs","content":"pub fn greeting() -> &'static str { \"hello from kunai\" }"}"#.into()),
+                ("read_file".into(), r#"{"path":"hello.rs"}"#.into()),
+            ],
+        },
+        StubTurn::Reply {
+            text: "The file is in place. Done.".into(),
+            tool_calls: vec![("finish".into(), r#"{"summary":"created hello.rs with greeting()"}"#.into())],
+        },
+    ]
+}
+
+#[tokio::main]
+async fn main() -> Result<()> {
+    let args = Args::parse();
+
+    let provider: Arc<dyn Provider> = match args.provider {
+        ProviderKind::Stub => {
+            let script = if args.script_demo { demo_script() } else { Vec::new() };
+            Arc::new(StubProvider::new(script))
+        }
+        ProviderKind::Openai => {
+            let base_url = args
+                .base_url
+                .clone()
+                .or_else(|| std::env::var("KUNAI_BASE_URL").ok())
+                .unwrap_or_else(|| "https://api.openai.com/v1".into());
+            let api_key = args
+                .api_key
+                .clone()
+                .or_else(|| std::env::var("KUNAI_API_KEY").ok())
+                .or_else(|| std::env::var("OPENAI_API_KEY").ok())
+                .context("openai provider needs --api-key or OPENAI_API_KEY")?;
+            let model = args.model.clone().context("openai provider needs --model")?;
+            Arc::new(OpenAiProvider::new(base_url, api_key, model))
+        }
+        ProviderKind::Anthropic => {
+            let base_url = args
+                .base_url
+                .clone()
+                .or_else(|| std::env::var("KUNAI_BASE_URL").ok())
+                .unwrap_or_else(|| "https://api.anthropic.com".into());
+            let api_key = args
+                .api_key
+                .clone()
+                .or_else(|| std::env::var("KUNAI_API_KEY").ok())
+                .or_else(|| std::env::var("ANTHROPIC_API_KEY").ok())
+                .context("anthropic provider needs --api-key or ANTHROPIC_API_KEY")?;
+            let model = args.model.clone().context("anthropic provider needs --model")?;
+            Arc::new(AnthropicProvider::new(base_url, api_key, model))
+        }
+    };
+
+    let session = if args.no_session {
+        None
+    } else {
+        Some(Session::create(
+            &args.root,
+            provider.name(),
+            provider.model(),
+            &args.prompt,
+        )?)
+    };
+
+    let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel::<Event>();
+    let printer = tokio::spawn(async move {
+        while let Some(ev) = rx.recv().await {
+            match ev {
+                Event::AssistantText { turn, text } => {
+                    println!("[turn {turn}] {text}");
+                }
+                Event::ToolCall { turn, name, arguments } => {
+                    println!("[turn {turn}] -> {name} {arguments}");
+                }
+                Event::ToolResult { turn, name, ok, preview } => {
+                    let mark = if ok { "ok" } else { "ERR" };
+                    println!("[turn {turn}] <- {name} [{mark}] {}", preview.lines().next().unwrap_or(""));
+                }
+            }
+        }
+    });
+
+    let agent = Agent {
+        max_turns: args.max_turns,
+        allow_bash: args.allow_bash,
+        events: Some(tx),
+        ..Agent::new(provider.as_ref(), &args.root).context("agent")?
+    };
+
+    println!(
+        "kunai: root={} provider={}/{} max_turns={}",
+        std::fs::canonicalize(&args.root)?.display(),
+        provider.name(),
+        provider.model(),
+        args.max_turns
+    );
+    let summary = agent.run(&args.prompt, session.as_ref()).await?;
+    drop(agent);
+    let _ = printer.await;
+
+    println!(
+        "summary: turns={} tool_calls={} tool_errors={} finished={}",
+        summary.turns, summary.tool_calls, summary.tool_errors, summary.finished
+    );
+    if !summary.finish_summary.is_empty() {
+        println!("finish: {}", summary.finish_summary);
+    }
+    if let Some(s) = &session {
+        println!("session: {}", s.dir().display());
+    }
+    Ok(())
+}

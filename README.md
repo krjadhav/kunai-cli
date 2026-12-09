@@ -125,6 +125,8 @@ Known limitation: idempotency is content-based and per-file. Two different sessi
 
 The visualization server (`kunai-workflow serve`) polls the real Temporal server: it lists `kunai_session` executions, queries each workflow's live state — status, turn counts, the tool log, and the transcript itself — and renders it as an auto-refreshing page. What you see is the workflow's actual durable state, not a side cache.
 
+![Durable session state rendered by `kunai-workflow serve`](docs/durable-sessions.png)
+
 ## Benchmarks
 
 Goal: a reproducible, comparable workload run in isolated processes against release binaries, measuring peak and steady-state RSS with client and server memory reported separately (local model servers and Temporal serve many clients; their footprint gets its own labeled row).

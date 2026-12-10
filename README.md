@@ -80,5 +80,21 @@ cargo run -p kunai-temporal -- serve --port 8787
 On macOS, build the release CLI as shown above, then run the memory benchmark against the scripted provider. It samples resident memory across the CLI’s process tree and writes the samples and summary under `bench/results/`.
 
 ```sh
-python3 bench/bench.py run kunai-cli-active-stub --repeats 3
+python3 bench/bench.py run kunai-cli-script-demo --repeats 3
 ```
+
+### Benchmark results
+
+These measurements come from December 9, 2026 on an ARM64 Mac running macOS 15.8.2. Each figure is the highest sampled resident set size (RSS) from one run, summed across the client and its observed helper processes. Shared memory can count toward more than one process.
+
+| Client | CLI task peak (MiB) | CLI open, no task (MiB) | Desktop window peak (MiB) |
+|---|---:|---:|---:|
+| Kunai 0.1.0 | 2.5 | — | — |
+| Claude Code 2.1.218 | 282.0 | 301.6 | — |
+| Codex CLI 0.174.0 | 108.8 | 527.9 | — |
+| OpenCode 1.18.10 | 795.9 | 1,431.1 | — |
+| Pi 1.8.0 | 131.1 | 132.7 | — |
+| Claude Desktop | — | — | 942.5 |
+| Cursor | — | — | 1,116.8 |
+
+Kunai’s scripted demo listed the workspace, wrote a file, and read it back. It finished in 0.13 seconds, and only one sample caught the process with resident memory, so its true peak could be higher. The other CLI task runs sent a short prompt to a local stub server. The middle column covers CLI startup and waiting, including the folder trust prompt for Codex. A dash means there is no recorded measurement for that scenario.

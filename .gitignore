@@ -3,5 +3,6 @@
 bench/.work/
 bench/results/
 .DS_Store
-.local/.DS_Store
+.local/README.md
+.local/
 *.log

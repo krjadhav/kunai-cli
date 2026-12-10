@@ -1,0 +1,218 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1440 900" font-family="'SF Mono', 'JetBrains Mono', 'Fira Code', Menlo, ui-monospace, monospace" role="img" aria-label="kunai-gpui CLI-style interface mockup">
+  <defs>
+    <linearGradient id="codeBand" x1="0" y1="0" x2="1" y2="0">
+      <stop offset="0" stop-color="#3a1e4a"/>
+      <stop offset=".5" stop-color="#1b4a74"/>
+      <stop offset="1" stop-color="#d86a2a"/>
+    </linearGradient>
+  </defs>
+
+  <!-- Terminal canvas -->
+  <rect width="1440" height="900" rx="14" fill="#0b0d12"/>
+  <rect x="1" y="1" width="1438" height="898" rx="13" fill="none" stroke="#1d212b"/>
+
+  <!-- Title bar -->
+  <g font-size="12">
+    <text x="24" y="30" fill="#4e5668">● ● ●</text>
+    <text x="90" y="32" fill="#86d794" font-weight="700">● kunai</text>
+    <text x="156" y="32" fill="#4e5668">· ~/src/mandel · smooth-coloring</text>
+    <text x="1416" y="32" text-anchor="end" fill="#86d794">√ Synced</text>
+  </g>
+  <line x1="12" y1="46" x2="1428" y2="46" stroke="#1d212b"/>
+
+  <!-- Thin pane dividers -->
+  <line x1="300" y1="46" x2="300" y2="884" stroke="#1d212b"/>
+  <line x1="1080" y1="46" x2="1080" y2="884" stroke="#1d212b"/>
+  <line x1="12" y1="500" x2="300" y2="500" stroke="#1d212b"/>
+  <line x1="1080" y1="520" x2="1428" y2="520" stroke="#1d212b"/>
+  <line x1="300" y1="700" x2="1080" y2="700" stroke="#1d212b"/>
+
+  <!-- ============ LEFT TOP: Sessions ============ -->
+  <g font-size="12">
+    <text x="24" y="72" fill="#86d794" font-weight="700">● sessions</text>
+    <text x="284" y="72" text-anchor="end" fill="#4e5668">[ + ]  [ ↻ ]</text>
+
+    <text x="24" y="104" fill="#f0d486">›</text>
+    <text x="40" y="104" fill="#e8ecf4" font-weight="700">smooth-coloring</text>
+    <text x="40" y="122" fill="#6e7689">  idle · ~/src/mandel</text>
+
+    <text x="24" y="150" fill="#4e5668">·</text>
+    <text x="40" y="150" fill="#aab3c4">look at the banding</text>
+    <text x="40" y="168" fill="#4e5668">  closed · ~/src/mandel</text>
+
+    <text x="24" y="196" fill="#4e5668">·</text>
+    <text x="40" y="196" fill="#aab3c4">survey the coloring code</text>
+    <text x="40" y="214" fill="#4e5668">  closed · ~/src/mandel</text>
+
+    <text x="24" y="242" fill="#4e5668">·</text>
+    <text x="40" y="242" fill="#aab3c4">profile the inner loop</text>
+    <text x="40" y="260" fill="#4e5668">  closed · ~/src/mandel</text>
+
+    <text x="24" y="288" fill="#4e5668">·</text>
+    <text x="40" y="288" fill="#aab3c4">off-by-one in the escape test?</text>
+    <text x="40" y="306" fill="#4e5668">  closed · ~/src/mandel</text>
+
+    <text x="24" y="334" fill="#4e5668">▾</text>
+    <text x="40" y="334" fill="#aab3c4">build on windows</text>
+    <text x="40" y="352" fill="#4e5668">  closed · ~/src/mandel</text>
+    <text x="56" y="374" fill="#4e5668">·</text>
+    <text x="72" y="374" fill="#aab3c4">find POSIX-only calls</text>
+    <text x="56" y="398" fill="#4e5668">·</text>
+    <text x="72" y="398" fill="#aab3c4">check the compiler flags</text>
+  </g>
+
+  <!-- ============ LEFT BOTTOM: Todo ============ -->
+  <g font-size="12">
+    <text x="24" y="528" fill="#86d794" font-weight="700">● todo</text>
+    <text x="284" y="528" text-anchor="end" fill="#4e5668">5 / 5 done</text>
+
+    <g fill="#c7cdda">
+      <text x="24" y="560">[✓] raise the escape radius</text>
+      <text x="24" y="584">[✓] compute the normalized count</text>
+      <text x="24" y="608">[✓] replace the palette with a</text>
+      <text x="44" y="624" fill="#6e7689">    cosine gradient</text>
+      <text x="24" y="648">[✓] render and compare</text>
+      <text x="24" y="672">[✓] check the render time</text>
+    </g>
+  </g>
+
+  <!-- ============ CENTER TOP: Transcript ============ -->
+  <g font-size="12">
+    <text x="320" y="72" fill="#86d794" font-weight="700">● transcript</text>
+    <text x="420" y="72" fill="#4e5668">· qwen3-coder · bash · build</text>
+    <text x="1060" y="72" text-anchor="end" fill="#4e5668">[ 🖼 ] [ 📂 ] [ 🛠 ]</text>
+
+    <!-- shell output -->
+    <text x="320" y="104" fill="#6e7689">$</text>
+    <text x="340" y="104" fill="#c7cdda">file renders/smooth.bmp</text>
+    <text x="320" y="122" fill="#aab3c4">renders/smooth.bmp: a BMP image, 960x600 pixels, shown to you as it is.</text>
+
+    <!-- render band -->
+    <g>
+      <rect x="320" y="138" width="520" height="180" rx="4" fill="#0e1218" stroke="#1d212b"/>
+      <circle cx="580" cy="228" r="80" fill="url(#codeBand)" opacity=".85"/>
+      <circle cx="580" cy="228" r="52" fill="#0e1218"/>
+      <circle cx="580" cy="228" r="28" fill="#d86a2a" opacity=".9"/>
+      <circle cx="580" cy="228" r="12" fill="#f3c678"/>
+      <g fill="#f7d79b" opacity=".7">
+        <circle cx="530" cy="190" r="3"/>
+        <circle cx="630" cy="190" r="3"/>
+        <circle cx="530" cy="266" r="3"/>
+        <circle cx="630" cy="266" r="3"/>
+        <circle cx="478" cy="228" r="5"/>
+        <circle cx="682" cy="228" r="5"/>
+      </g>
+    </g>
+
+    <text x="320" y="346" fill="#6e7689">* agent</text>
+    <text x="320" y="368" fill="#e8ecf4" font-size="16" font-weight="700">smooth coloring is in</text>
+
+    <g fill="#c7cdda">
+      <text x="320" y="394">the bands are gone. each pixel's shade now follows the</text>
+      <text x="320" y="412" fill="#f0d486">normalized iteration count</text>
+      <text x="498" y="412" fill="#c7cdda">, µ = n + 1 − log₂(log |z|), so pixels</text>
+      <text x="320" y="430">one iteration apart differ by a fraction of a shade instead of</text>
+      <text x="320" y="448">jumping across the palette, and the larger escape radius keeps µ</text>
+      <text x="320" y="466">accurate.</text>
+    </g>
+
+    <!-- ASCII table -->
+    <g fill="#aab3c4">
+      <text x="320" y="498">┌────────────────┬───────────────────┬───────────────────────────┐</text>
+      <text x="320" y="516">│                │ before            │ after                     │</text>
+      <text x="320" y="534">├────────────────┼───────────────────┼───────────────────────────┤</text>
+      <text x="320" y="552">│ coloring       │ <tspan fill="#f0d486">palette[n % 16]</tspan>   │ cosine gradient @ √(µ/512)│</text>
+      <text x="320" y="570">│ escape radius  │ <tspan fill="#f0d486">2</tspan>                 │ <tspan fill="#f0d486">256</tspan>                       │</text>
+      <text x="320" y="588">│ render 960×600 │ <tspan fill="#f0d486">0.18 s</tspan>            │ <tspan fill="#f0d486">0.20 s</tspan>  ⏰                │</text>
+      <text x="320" y="606">└────────────────┴───────────────────┴───────────────────────────┘</text>
+    </g>
+
+    <g fill="#c7cdda">
+      <text x="320" y="636">• <tspan fill="#f0d486">renders/smooth.bmp</tspan> is the default view. <tspan fill="#f0d486">renders/smooth-4k.bmp</tspan>,</text>
+      <text x="320" y="654">  from job 1, is the same view at 3840×2400.</text>
+      <text x="320" y="676">• job 2's five timings agree with the first: <tspan fill="#f0d486">log2</tspan> and <tspan fill="#f0d486">cos</tspan> run once</text>
+    </g>
+  </g>
+
+  <!-- ============ CENTER BOTTOM: Prompt ============ -->
+  <g font-size="12">
+    <text x="320" y="724" fill="#86d794" font-weight="700">● prompt</text>
+    <text x="1060" y="724" text-anchor="end" fill="#4e5668">idle · enter to send</text>
+
+    <text x="320" y="756" fill="#f0d486">›</text>
+    <text x="340" y="756" fill="#e8ecf4">yes, add -p with a few named palettes: fire, ocean, and</text>
+    <text x="320" y="774" fill="#aab3c4">  a grayscale one for printing.</text>
+    <rect x="320" y="790" width="7" height="14" fill="#86d794"/>
+
+    <text x="320" y="840" fill="#86d794">►►</text>
+    <text x="348" y="840" fill="#f0d486">auto mode on</text>
+    <text x="464" y="840" fill="#6e7689">(shift+tab to cycle)</text>
+    <text x="1060" y="840" text-anchor="end" fill="#6e7689">tokens: 14.2k / 200k</text>
+  </g>
+
+  <!-- ============ RIGHT TOP: Jobs / Log ============ -->
+  <g font-size="12">
+    <text x="1100" y="72" fill="#86d794" font-weight="700">● jobs</text>
+    <text x="1152" y="72" fill="#4e5668">log</text>
+
+    <text x="1100" y="104" fill="#86d794" font-weight="700">[✓]</text>
+    <text x="1136" y="104" fill="#c7cdda">job 2 · 982ms · 40 B</text>
+    <g fill="#aab3c4">
+      <text x="1100" y="124">$ TIMEFORMAT='%R s'; for i in 1 2</text>
+      <text x="1100" y="142">  3 4 5; do time ./mandel; done</text>
+      <text x="1100" y="162" fill="#f0d486">  0.193 s</text>
+      <text x="1100" y="178" fill="#f0d486">  0.194 s</text>
+      <text x="1100" y="194" fill="#f0d486">  0.194 s</text>
+      <text x="1100" y="210" fill="#f0d486">  0.196 s</text>
+    </g>
+
+    <line x1="1100" y1="226" x2="1416" y2="226" stroke="#1d212b"/>
+
+    <text x="1100" y="252" fill="#86d794" font-weight="700">[✓]</text>
+    <text x="1136" y="252" fill="#c7cdda">job 1 · 3s · 27 B</text>
+    <g fill="#aab3c4">
+      <text x="1100" y="272">$ ./mandel 3840 2400 \</text>
+      <text x="1100" y="290">    &gt;renders/smooth-4k.bmp</text>
+      <text x="1100" y="308" fill="#f0d486">  27M  renders/smooth-4k.bmp</text>
+    </g>
+
+    <line x1="1100" y1="328" x2="1416" y2="328" stroke="#1d212b"/>
+
+    <text x="1100" y="354" fill="#86d794" font-weight="700">[✓]</text>
+    <text x="1136" y="354" fill="#c7cdda">job 0 · bootstrap · 1.4s</text>
+    <g fill="#aab3c4">
+      <text x="1100" y="374">$ cargo build --release</text>
+      <text x="1100" y="392" fill="#6e7689">  compiling kunai-core</text>
+      <text x="1100" y="408" fill="#6e7689">  compiling kunai-gpui</text>
+      <text x="1100" y="424" fill="#f0d486">  finished in 1.43s</text>
+    </g>
+
+    <text x="1100" y="470" fill="#6e7689">* 3 jobs · 0 failed</text>
+    <text x="1416" y="470" text-anchor="end" fill="#86d794">● running 0</text>
+  </g>
+
+  <!-- ============ RIGHT BOTTOM: Plan ============ -->
+  <g font-size="12">
+    <text x="1100" y="548" fill="#86d794" font-weight="700">● plan</text>
+    <text x="1416" y="548" text-anchor="end" fill="#4e5668">plan mode: off</text>
+
+    <text x="1100" y="580" fill="#e8ecf4" font-weight="700">smooth coloring for mandel</text>
+
+    <text x="1100" y="608" fill="#f0d486">› what's wrong</text>
+    <g fill="#c7cdda">
+      <text x="1100" y="628"><tspan fill="#f0d486">color()</tspan> picks a palette entry by the</text>
+      <text x="1100" y="644">raw iteration count, <tspan fill="#f0d486">n % 16</tspan>, so</text>
+      <text x="1100" y="660">neighboring pixels one iteration</text>
+      <text x="1100" y="676">apart jump between unrelated colors.</text>
+    </g>
+
+    <text x="1100" y="706" fill="#f0d486">› steps</text>
+    <g fill="#c7cdda">
+      <text x="1100" y="726">1. escape radius — test 256² not 4</text>
+      <text x="1100" y="746">2. normalized count — µ = n + 1 −</text>
+      <text x="1116" y="762">log₂(log |z|)</text>
+      <text x="1100" y="782">3. palette — cosine @ √(µ/MAXITER)</text>
+      <text x="1100" y="802">4. render renders/smooth.bmp</text>
+    </g>
+  </g>
+</svg>

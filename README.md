@@ -1,145 +1,46 @@
-# Kunai
+I’ve been fascinated with on-device models for a couple of years now. The better open weight models, including some that inference on regular, higher-end consumer hardware at tolerable speeds, are now reliable enough to handle simpler programming tasks. This requires a coding harness, but so far this year I’ve been disappointed by all the harness offerings. For inexplicable reasons most are built with web stacks, and consume enormous amounts of memory. At its core a coding harness is essentially curl glued to popen(). This should not require gigabytes of RAM. So I built my own: Kunai. It’s written in Rust, with a headless CLI and a native GPUI window that share the same engine.
 
-Kunai is a native Rust coding harness: one engine that speaks the OpenAI Chat Completions API and Anthropic's Messages API, local or remote, and drives a workspace through a tool loop. Three front-ends share that engine: a headless CLI (`kunai`), a native GPUI window (`kunai-gpui`), and durable sessions that run as Temporal workflows (`kunai-workflow`) and survive a crash mid-task. A benchmark suite measures what each interface costs in memory next to Claude Code, Codex, OpenCode, Pi, and Cursor.
+![Planned Kunai GPUI layout with the transcript and prompt in the center](docs/gpui-mockup.svg)
 
-## Status
+Note that Kunai comes with no model built-in. You’re expected to supply that yourself, such as with llama.cpp, a workplace on-prem model, OpenRouter, Anthropic API, OpenAI API, etc.
 
-What is implemented and verified today:
+For those unfamiliar with coding harnesses: In a chat interface you and the AI take turns writing messages to each other. A coding harness extends this concept, allowing an AI to “talk” to tools offered by the harness. Tools “reply” with their outputs. A tool might read or write a file, or run a shell command. An AI will go from tool call to tool call on its own, looping on the results. Such an AI is called an agent.
 
-- **Engine** (`crates/kunai-core`): provider trait, tool loop, workspace tools, session transcripts. 12 unit/integration tests pass, including workspace-escape attempts through relative paths and symlinked parent directories.
-- **Providers**: OpenAI-compatible and Anthropic Messages APIs, local or remote. Both verified end-to-end against a local Ollama server (`gemma4:e2b`) — real model, real tool calls, real file edits, zero paid API credits. Transient failures (network, 429, 5xx) retry with backoff; client errors (4xx) fail fast so a bad key is never retried.
-- **Headless CLI** (`kunai`): runs the full loop in a terminal, over ssh, or in the background. Verified with the built-in scripted provider and with the live local model.
-- **Durable sessions** (`kunai-workflow`): Temporal workflows where the conversation transcript *is* the workflow state. Tool mutations are redelivery-safe; provider credentials never appear in workflow history. Builds; live verification on a local Temporal dev server is in progress.
-- **GPUI window** (`kunai-gpui`): in progress.
+The headless engine runs in a terminal, over SSH, or in the background. With a little extra setup, Kunai can also run a session as a Temporal workflow. If the worker stops, its replacement rebuilds the transcript from workflow history and picks up after the last completed activity. You can watch the session with `kunai-workflow serve`.
 
-Memory measurements: **pending** — the benchmark runner and release binaries are being prepared; numbers land in [Benchmarks](#benchmarks) once collected.
+![Durable session state rendered by kunai-workflow serve](docs/durable-sessions.png)
 
-## Quick start
+The planned Temporal tab shows the same session as a graph of model turns and tool calls.
 
-Run the scripted demo (no network, deterministic):
+![Planned Temporal workflow panel in Kunai](docs/temporal-graph-mockup.svg)
 
-```sh
-cargo run -p kunai-cli -- --root /tmp/demo --provider stub --script-demo \
-  --prompt "explore and create a hello module"
-```
+### Configuration
 
-Point the same binary at a local model server (Ollama, llama.cpp, vLLM, LiteLLM):
+The CLI takes its configuration on the command line. A typical configuration for a model served locally by Ollama may look like:
 
 ```sh
-ollama serve &
 cargo run -p kunai-cli -- --root . --provider openai \
   --base-url http://localhost:11434/v1 --model gemma4:e2b \
-  --prompt "read main.rs and fix the failing test" --allow-bash
+  --prompt "List the files in this workspace."
 ```
 
-Or at Anthropic — remote, or any Messages-API-compatible endpoint:
+For a hosted endpoint, set `OPENAI_API_KEY` or `ANTHROPIC_API_KEY` to match the provider. To try the tool loop before connecting a model, run the scripted demo. It creates and reads back `hello.rs` in a temporary workspace.
 
 ```sh
-export ANTHROPIC_API_KEY=...
-cargo run -p kunai-cli -- --root . --provider anthropic \
-  --model claude-sonnet-4-5 --prompt "add error handling to the parser"
+cargo run -p kunai-cli -- --root "$(mktemp -d)" --provider stub --script-demo \
+  --prompt "Create a hello module."
 ```
 
-Run a durable session on a local Temporal dev server, then watch its live state:
+### Passive Rendering
 
-```sh
-temporal server start-dev --namespace kunai &
-cargo run -p kunai-temporal -- run --root /tmp/demo --script-demo \
-  --prompt "create hello.rs"                       # blocks until done
-cargo run -p kunai-temporal -- serve --port 8787   # http://127.0.0.1:8787
-```
+A coding harness spends much of its time waiting on the model or a tool. The GPUI window runs the agent on a separate thread. While a session is running, the window checks for events every 120 milliseconds and updates the transcript when one arrives.
 
-## Where a coding turn runs
+### Never wait forever
 
-Every front-end embeds the same engine. A provider adapter translates between the model's API and the engine's tool calls, so a headless test exercises the same file-editing loop as the desktop client — without opening a window or sending code to a hosted model.
+The harness itself plows through intermittent errors, trying its best to drive the agent to complete its task. Model requests time out after five minutes. The provider retries network errors, rate limits, and server errors with backoff. A failed tool call goes back to the model so it can try again. The CLI limits a session to 16 model turns by default. You can change that with `--max-turns`.
 
-```text
-┌─────────┐   prompt    ┌──────────────────────┐   tools schema   ┌──────────┐
-│  human  │ ──────────▶ │       engine         │ ───────────────▶ │  model   │
-└─────────┘             │  crates/kunai-core   │                  │ local or │
-     ▲                  │                      │ ◀─────────────── │  remote  │
-     │ transcript       │  loop:               │   reply + tool   └──────────┘
-┌────┴─────┐            │   1. send transcript │        calls
-│ CLI/GPUI │            │   2. run each tool   │        │
-│ Temporal │            │   3. feed results    │        ▼
-└──────────┘            │     back, repeat     │   ┌────────────────────┐
-                        └──────────────────────┘   │ read / write /edit │
-                              ▲                    │ list / grep / bash │
-                              └────────────────────│ finish             │
-                                                 └────────────────────┘
-```
+### The usual features
 
-The tool loop keeps plowing through errors: a failed tool call becomes an error result the model can see and recover from, not a crash.
+Kunai can list directories, search file contents, and read, write, or edit files under the session root. The CLI saves the transcript under `.kunai/sessions/`. Pass `--allow-bash` if you also want the agent to run shell commands.
 
-## Providers
-
-Two API shapes, each usable local or remote:
-
-| Provider kind | API | Local example | Remote example |
-|---|---|---|---|
-| `openai` | Chat Completions + tools | `http://localhost:11434/v1` (Ollama) | `https://api.openai.com/v1` |
-| `anthropic` | Messages + tool use | `http://localhost:11434` (Ollama) | `https://api.anthropic.com` |
-
-Two provider quirks are handled because real servers produce them: Ollama sometimes returns tool-call `arguments` as a decoded object instead of a JSON string, and reasoning models may put text in `reasoning`/`reasoning_content` while leaving `content` empty. Both are normalized before the loop sees them.
-
-## Workspace boundary
-
-Every file tool resolves paths against the session root:
-
-- Relative paths stay inside the root; `..` that would escape is rejected.
-- Absolute paths are interpreted relative to the root.
-- Reads canonicalize the target so a symlink inside the root cannot smuggle a read outside.
-- Writes canonicalize the deepest existing ancestor, so a symlinked *directory* cannot redirect a write outside either.
-- `bash` bypasses all of this by design and is off unless you pass `--allow-bash`. Run sessions with a root you can afford to lose.
-
-## Durable sessions on Temporal
-
-`kunai-workflow` runs a coding session as a `kunai_session` workflow. The transcript lives in the workflow, so a worker crash loses nothing — replay rebuilds state from history and the next activity picks up where the last completed one ended.
-
-```text
-kunai_session workflow (state: messages, turn count, tool log)
-  │
-  ├─ activity provider_turn ──▶ worker env: pinned KUNAI_BASE_URL + key
-  │     input: transcript so far        (recorded in history; no secrets)
-  │     output: reply + tool calls
-  │
-  └─ activity run_tool (one per call, stable id kunai-t{N}-tool-{i})
-        input: tool name + arguments    (recorded in history)
-        output: result                  (idempotent under redelivery)
-```
-
-Three properties matter and each is handled explicitly:
-
-**Replay safety.** Workflow code is deterministic: no clocks, no randomness, no I/O. All nondeterminism lives in activities, and every activity output is recorded in history, so replay reconstructs the transcript exactly.
-
-**Credentials never enter history.** `ProviderConfig` has no `api_key` field. Keys are resolved from the *worker's* environment at activity execution time, and only sent to the worker-pinned endpoint: `KUNAI_PROVIDER` and `KUNAI_BASE_URL` fix which provider and host a worker serves, and an activity whose configured `base_url` does not match the pinned endpoint fails closed. A recorded workflow payload cannot redirect a worker's key to another host. The provider-specific fallback (`OPENAI_API_KEY` vs `ANTHROPIC_API_KEY`) is selected by the pinned kind, never by payload.
-
-**At-least-once delivery.** Temporal can redeliver an activity whose response was lost. Tool activities handle this explicitly:
-
-- `read_file`, `list_dir`, `grep` — read-only, redelivery is harmless.
-- `write_file` — redelivery detects identical content and returns `unchanged` instead of rewriting.
-- `edit_file` — redelivery detects `old` absent and `new` present and returns `already applied`.
-- `bash` — **not idempotent and never will be.** The workflow gives tool activities a one-attempt retry policy, so a failed or ambiguous command is reported to the model (which can adapt) rather than silently re-executed. Even so, if a `bash` activity completes but its response is lost, the command *will* run twice. Treat session roots as disposable, and keep `bash` off for anything you cannot re-run.
-
-Known limitation: idempotency is content-based and per-file. Two different sessions editing the same file concurrently can still interleave; Temporal serializes one workflow's own activities, not across workflows.
-
-The visualization server (`kunai-workflow serve`) polls the real Temporal server: it lists `kunai_session` executions, queries each workflow's live state — status, turn counts, the tool log, and the transcript itself — and renders it as an auto-refreshing page. What you see is the workflow's actual durable state, not a side cache.
-
-![Durable session state rendered by `kunai-workflow serve`](docs/durable-sessions.png)
-
-## Benchmarks
-
-Goal: a reproducible, comparable workload run in isolated processes against release binaries, measuring peak and steady-state RSS with client and server memory reported separately (local model servers and Temporal serve many clients; their footprint gets its own labeled row).
-
-Status: **measurements pending** — the runner and release builds are in flight. Numbers, methodology, and limitations will appear here.
-
-Planned comparators: Claude Code, Codex CLI, OpenCode, Pi, Cursor — against `kunai` headless and `kunai-gpui`. Paid APIs will not be touched; agents that cannot run a comparable local workload will be measured at their closest free equivalent (startup/idle footprint) and labeled as such.
-
-## Development
-
-```sh
-cargo test --workspace          # engine unit + integration tests
-cargo build --release           # optimized binaries in target/release/
-```
-
-Binaries: `kunai` (headless engine), `kunai-gpui` (native window), `kunai-workflow` (durable sessions + visualization). Layout: `crates/kunai-core` (engine), `crates/kunai-cli`, `crates/kunai-gpui`, `crates/kunai-temporal`.
+Like all harnesses, the permissions system will not stop a malicious agent. Agents are writing and running programs on your computer, and so can ultimately access everything the harness can access. Permissions are about gently reminding the agent of your wishes, and catching simple mistakes. Kunai’s file tools check paths against the workspace root. Once you enable Bash, commands run with your user account’s permissions. If you want to lock an agent out, you have to restrict the harness itself, putting it in a container or on a Raspberry Pi, at the usual cost of inconvenience or cutting off useful resources.

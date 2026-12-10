@@ -2,19 +2,13 @@
 
 I’ve been fascinated with on-device models for a couple of years now. The better open weight models, including some that inference on regular, higher-end consumer hardware at tolerable speeds, are now reliable enough to handle simpler programming tasks. This requires a coding harness, but so far this year I’ve been disappointed by all the harness offerings. For inexplicable reasons most are built with web stacks, and consume enormous amounts of memory. At its core a coding harness is essentially curl glued to popen(). This should not require gigabytes of RAM. So I built my own: Kunai. It’s written in Rust, with a headless CLI and a native GPUI window that share the same engine.
 
-![Planned Kunai GPUI layout with the transcript and prompt in the center](docs/gpui-mockup.svg)
+![Planned Temporal tab showing model turns and tool calls in a Kunai session](docs/temporal-graph-mockup.svg)
 
 Note that Kunai comes with no model built-in. You’re expected to supply that yourself, such as with llama.cpp, a workplace on-prem model, OpenRouter, Anthropic API, OpenAI API, etc.
 
 For those unfamiliar with coding harnesses: In a chat interface you and the AI take turns writing messages to each other. A coding harness extends this concept, allowing an AI to “talk” to tools offered by the harness. Tools “reply” with their outputs. A tool might read or write a file, or run a shell command. An AI will go from tool call to tool call on its own, looping on the results. Such an AI is called an agent.
 
 The headless engine runs in a terminal, over SSH, or in the background. With a little extra setup, Kunai can also run a session as a Temporal workflow. If the worker stops, its replacement rebuilds the transcript from workflow history and picks up after the last completed activity. You can watch the session with `kunai-workflow serve`.
-
-![Durable session state rendered by kunai-workflow serve](docs/durable-sessions.png)
-
-The planned Temporal tab shows the same session as a graph of model turns and tool calls.
-
-![Planned Temporal workflow panel in Kunai](docs/temporal-graph-mockup.svg)
 
 ### Configuration
 
@@ -34,6 +28,8 @@ cargo run -p kunai-cli -- --root "$(mktemp -d)" --provider stub --script-demo \
 ```
 
 ### Passive Rendering
+
+![Planned Kunai GPUI layout with the transcript and prompt in the center](docs/gpui-mockup.svg)
 
 A coding harness spends much of its time waiting on the model or a tool. The GPUI window runs the agent on a separate thread. While a session is running, the window checks for events every 120 milliseconds and updates the transcript when one arrives.
 

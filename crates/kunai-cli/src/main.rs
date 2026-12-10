@@ -8,6 +8,8 @@
 //!   kunai --root . --provider anthropic --api-key $ANTHROPIC_API_KEY \
 //!       --model claude-sonnet-4-5 --prompt "fix the failing test" --allow-bash
 
+mod tui;
+
 use std::path::PathBuf;
 use std::sync::Arc;
 
@@ -59,6 +61,10 @@ struct Args {
     /// Skip writing the session transcript under <root>/.kunai/sessions.
     #[arg(long)]
     no_session: bool,
+
+    /// Full-screen Temporal-style dashboard with live panes.
+    #[arg(long)]
+    tui: bool,
 }
 
 #[derive(Clone, ValueEnum)]
@@ -141,6 +147,18 @@ async fn main() -> Result<()> {
             &args.prompt,
         )?)
     };
+
+    if args.tui {
+        return tui::run(
+            args.root.clone(),
+            args.prompt.clone(),
+            args.max_turns,
+            args.allow_bash,
+            provider,
+            session,
+        )
+        .await;
+    }
 
     let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel::<Event>();
     let printer = tokio::spawn(async move {

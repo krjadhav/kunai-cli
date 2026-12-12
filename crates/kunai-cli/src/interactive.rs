@@ -32,6 +32,12 @@ use kunai_core::session::Session;
 
 const MAX_LINES: usize = 2000;
 
+const SPLASH_ART: &str = r"                 _.---.
+   .-.          /     `--._
+  ( O )=///////=|==========>
+   `-'          \     _.--'
+                 `---'";
+
 #[derive(Clone, Debug)]
 pub struct PaneCfg {
     pub root: PathBuf,
@@ -106,10 +112,12 @@ fn build_provider(cfg: &PaneCfg) -> Result<Arc<dyn Provider>> {
             let base = cfg
                 .base_url
                 .clone()
+                .or_else(|| std::env::var("KUNAI_BASE_URL").ok())
                 .unwrap_or_else(|| "https://api.openai.com/v1".into());
             let key = cfg
                 .api_key
                 .clone()
+                .or_else(|| std::env::var("KUNAI_API_KEY").ok())
                 .or_else(|| std::env::var("OPENAI_API_KEY").ok())
                 .unwrap_or_default();
             Arc::new(OpenAiProvider::new(base, key, cfg.model.clone()))
@@ -118,10 +126,12 @@ fn build_provider(cfg: &PaneCfg) -> Result<Arc<dyn Provider>> {
             let base = cfg
                 .base_url
                 .clone()
+                .or_else(|| std::env::var("KUNAI_BASE_URL").ok())
                 .unwrap_or_else(|| "https://api.anthropic.com".into());
             let key = cfg
                 .api_key
                 .clone()
+                .or_else(|| std::env::var("KUNAI_API_KEY").ok())
                 .or_else(|| std::env::var("ANTHROPIC_API_KEY").ok())
                 .unwrap_or_default();
             Arc::new(AnthropicProvider::new(base, key, cfg.model.clone()))
@@ -406,20 +416,20 @@ fn apply_key(app: &mut App, k: KeyEvent) {
         KeyCode::Backspace => {
             let p = app.focused();
             if p.cursor > 0 {
-                p.cursor -= 1;
+                p.cursor = p.input[..p.cursor].char_indices().next_back().unwrap().0;
                 p.input.remove(p.cursor);
             }
         }
         KeyCode::Left => {
             let p = app.focused();
             if p.cursor > 0 {
-                p.cursor -= 1;
+                p.cursor = p.input[..p.cursor].char_indices().next_back().unwrap().0;
             }
         }
         KeyCode::Right => {
             let p = app.focused();
             if p.cursor < p.input.len() {
-                p.cursor += 1;
+                p.cursor += p.input[p.cursor..].chars().next().unwrap().len_utf8();
             }
         }
         KeyCode::Home => app.focused().cursor = 0,
@@ -511,6 +521,8 @@ fn draw_pane(f: &mut ratatui::Frame, area: Rect, pane: &Pane, is_focus: bool) {
             format!(" {} ", pane.header()),
             Style::default().fg(Color::White),
         ));
+    let version = concat!(" v", env!("CARGO_PKG_VERSION"), " ");
+    let t_block = t_block.title(Line::from(version).right_aligned());
     let visible_h = inner[0].height.saturating_sub(2) as usize;
     let total = pane.transcript.len();
     let scroll = pane.scroll as usize;
@@ -535,8 +547,30 @@ fn draw_pane(f: &mut ratatui::Frame, area: Rect, pane: &Pane, is_focus: bool) {
             Line::from(Span::styled(s.clone(), style))
         })
         .collect();
-    let p = Paragraph::new(lines).block(t_block).wrap(Wrap { trim: false });
-    f.render_widget(p, inner[0]);
+    let body = t_block.inner(inner[0]);
+    f.render_widget(t_block, inner[0]);
+    if pane.transcript.is_empty() {
+        let accent = Style::default().fg(Color::Cyan);
+        let mut welcome = Vec::new();
+        if body.height >= 15 && body.width >= 30 {
+            welcome.extend(SPLASH_ART.lines().map(|row| Line::styled(row, accent)));
+        }
+        welcome.push(Line::styled("K U N A I", accent.add_modifier(Modifier::BOLD)));
+        welcome.push(Line::from("/help for commands · Enter to submit"));
+        if pane.cfg.provider_kind == "stub" {
+            welcome.push(Line::styled("Demo provider active", Style::default().fg(Color::Yellow)));
+            welcome.push(Line::from("Set OPENAI_API_KEY or ANTHROPIC_API_KEY and restart."));
+        }
+        welcome.push(Line::from(""));
+        welcome.push(Line::from("Try a task with your model"));
+        welcome.push(Line::styled("Explain how this repo starts up", accent));
+        welcome.push(Line::styled("Find TODOs and group them by file", accent));
+        let offset = body.height.saturating_sub(welcome.len() as u16 + 2) / 2;
+        let region = Rect::new(body.x, body.y + offset, body.width, body.height - offset);
+        f.render_widget(Paragraph::new(welcome).centered().wrap(Wrap { trim: false }), region);
+    } else {
+        f.render_widget(Paragraph::new(lines).wrap(Wrap { trim: false }), body);
+    }
 
     // Input.
     let prompt = if pane.running { "… " } else { "> " };

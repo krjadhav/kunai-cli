@@ -11,6 +11,7 @@
 
 mod interactive;
 mod tui;
+mod update_check;
 
 use std::io::Write;
 use std::path::PathBuf;
@@ -230,6 +231,9 @@ fn stdin_is_tty() -> bool {
 #[tokio::main(flavor = "current_thread")]
 async fn main() -> Result<()> {
     let args = Args::parse();
+    if update_check::require_current().await? {
+        return Ok(());
+    }
 
     let kind = args.provider.clone().unwrap_or_else(autodetect_provider);
     let provider = build_provider(&args, kind.clone())?;

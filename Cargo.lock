@@ -3440,10 +3440,15 @@ dependencies = [
  "crossterm",
  "futures",
  "kunai-core",
+ "mockito",
  "ratatui",
+ "reqwest",
+ "semver",
  "serde",
  "serde_json",
+ "tempfile",
  "tokio",
+ "toml 0.8.23",
 ]
 
 [[package]]

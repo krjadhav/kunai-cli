@@ -28,8 +28,11 @@ printf 'kunai install: building release (this takes a minute)...\n'
 cargo build --release -p kunai-cli
 
 mkdir -p "$INSTALL_DIR"
-cp target/release/kunai "$INSTALL_DIR/kunai"
-chmod +x "$INSTALL_DIR/kunai"
+staged="$(mktemp "$INSTALL_DIR/.kunai.XXXXXX")"
+trap 'rm -rf "$TMP"; rm -f "$staged"' EXIT
+cp target/release/kunai "$staged"
+chmod +x "$staged"
+mv -f "$staged" "$INSTALL_DIR/kunai"
 
 printf 'kunai install: ok -> %s\n' "$INSTALL_DIR/kunai"
 "$INSTALL_DIR/kunai" --version || true

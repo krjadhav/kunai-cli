@@ -3432,7 +3432,7 @@ dependencies = [
 
 [[package]]
 name = "kunai-cli"
-version = "0.2.0"
+version = "0.3.0"
 dependencies = [
  "anyhow",
  "chrono",
@@ -3448,7 +3448,7 @@ dependencies = [
 
 [[package]]
 name = "kunai-core"
-version = "0.2.0"
+version = "0.3.0"
 dependencies = [
  "anyhow",
  "async-trait",
@@ -3463,7 +3463,7 @@ dependencies = [
 
 [[package]]
 name = "kunai-gpui"
-version = "0.2.0"
+version = "0.3.0"
 dependencies = [
  "anyhow",
  "gpui",
@@ -3473,7 +3473,7 @@ dependencies = [
 
 [[package]]
 name = "kunai-temporal"
-version = "0.2.0"
+version = "0.3.0"
 dependencies = [
  "anyhow",
  "axum",

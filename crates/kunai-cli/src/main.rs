@@ -2,21 +2,23 @@
 //! loop in any terminal, over ssh, or in the background — no window needed.
 //!
 //! Examples:
-//!   kunai --root . --provider stub --prompt "list the workspace" --script-demo
-//!   kunai --root . --provider openai --base-url http://localhost:11434/v1 \
-//!       --model gemma4:e2b --prompt "add a README to this project"
-//!   kunai --root . --provider anthropic --api-key $ANTHROPIC_API_KEY \
-//!       --model claude-sonnet-4-5 --prompt "fix the failing test" --allow-bash
+//!   kunai                                        (interactive REPL, autodetect provider)
+//!   kunai "fix the failing test"                 (one-shot with positional prompt)
+//!   kunai --allow-bash "run the tests"           (interactive after a first task)
+//!   kunai --provider stub --script-demo          (offline deterministic demo)
+//!   kunai --provider openai --base-url http://localhost:11434/v1 \
+//!         --model gemma4:e2b "add a README"       (local OpenAI-compatible server)
 
 mod tui;
 
+use std::io::Write;
 use std::path::PathBuf;
 use std::sync::Arc;
 
 use anyhow::{Context, Result};
 use clap::{Parser, ValueEnum};
-use kunai_core::agent::{Agent, Event};
-use kunai_core::provider::{AnthropicProvider, OpenAiProvider, Provider, StubProvider, StubTurn};
+use kunai_core::agent::{Agent, Event, SYSTEM_PROMPT};
+use kunai_core::provider::{AnthropicProvider, Message, OpenAiProvider, Provider, StubProvider, StubTurn};
 use kunai_core::session::Session;
 
 #[derive(Parser)]
@@ -26,15 +28,16 @@ struct Args {
     #[arg(long, default_value = ".")]
     root: PathBuf,
 
-    /// Provider backend.
-    #[arg(long, value_enum, default_value_t = ProviderKind::Stub)]
-    provider: ProviderKind,
+    /// Provider backend. Default autodetects from env: ANTHROPIC_API_KEY picks
+    /// anthropic, else OPENAI_API_KEY picks openai, else stub.
+    #[arg(long, value_enum)]
+    provider: Option<ProviderKind>,
 
     /// Base URL for openai/anthropic providers (local or remote endpoint).
     #[arg(long)]
     base_url: Option<String>,
 
-    /// Model name.
+    /// Model name. Defaults: anthropic=claude-sonnet-4-5, openai=gpt-4o-mini.
     #[arg(long)]
     model: Option<String>,
 
@@ -42,9 +45,13 @@ struct Args {
     #[arg(long)]
     api_key: Option<String>,
 
-    /// Task for the agent.
+    /// Task for the agent. If omitted, kunai drops into an interactive REPL.
     #[arg(long)]
-    prompt: String,
+    prompt: Option<String>,
+
+    /// Positional one-shot prompt (same as --prompt). Omit for REPL.
+    #[arg(trailing_var_arg = true)]
+    task: Vec<String>,
 
     /// Maximum provider round-trips.
     #[arg(long, default_value_t = 16)]
@@ -96,11 +103,18 @@ fn demo_script() -> Vec<StubTurn> {
     ]
 }
 
-#[tokio::main]
-async fn main() -> Result<()> {
-    let args = Args::parse();
+fn autodetect_provider() -> ProviderKind {
+    if std::env::var_os("ANTHROPIC_API_KEY").is_some() {
+        ProviderKind::Anthropic
+    } else if std::env::var_os("OPENAI_API_KEY").is_some() {
+        ProviderKind::Openai
+    } else {
+        ProviderKind::Stub
+    }
+}
 
-    let provider: Arc<dyn Provider> = match args.provider {
+fn build_provider(args: &Args, kind: ProviderKind) -> Result<Arc<dyn Provider>> {
+    Ok(match kind {
         ProviderKind::Stub => {
             let script = if args.script_demo { demo_script() } else { Vec::new() };
             Arc::new(StubProvider::new(script))
@@ -116,8 +130,12 @@ async fn main() -> Result<()> {
                 .clone()
                 .or_else(|| std::env::var("KUNAI_API_KEY").ok())
                 .or_else(|| std::env::var("OPENAI_API_KEY").ok())
-                .unwrap_or_default(); // local servers like Ollama ignore auth
-            let model = args.model.clone().context("openai provider needs --model")?;
+                .unwrap_or_default();
+            let model = args
+                .model
+                .clone()
+                .or_else(|| std::env::var("KUNAI_MODEL").ok())
+                .unwrap_or_else(|| "gpt-4o-mini".into());
             Arc::new(OpenAiProvider::new(base_url, api_key, model))
         }
         ProviderKind::Anthropic => {
@@ -131,37 +149,20 @@ async fn main() -> Result<()> {
                 .clone()
                 .or_else(|| std::env::var("KUNAI_API_KEY").ok())
                 .or_else(|| std::env::var("ANTHROPIC_API_KEY").ok())
-                .unwrap_or_default(); // local Anthropic-compatible servers ignore auth
-            let model = args.model.clone().context("anthropic provider needs --model")?;
+                .unwrap_or_default();
+            let model = args
+                .model
+                .clone()
+                .or_else(|| std::env::var("KUNAI_MODEL").ok())
+                .unwrap_or_else(|| "claude-sonnet-4-5".into());
             Arc::new(AnthropicProvider::new(base_url, api_key, model))
         }
-    };
+    })
+}
 
-    let session = if args.no_session {
-        None
-    } else {
-        Some(Session::create(
-            &args.root,
-            provider.name(),
-            provider.model(),
-            &args.prompt,
-        )?)
-    };
-
-    if args.tui {
-        return tui::run(
-            args.root.clone(),
-            args.prompt.clone(),
-            args.max_turns,
-            args.allow_bash,
-            provider,
-            session,
-        )
-        .await;
-    }
-
+fn spawn_printer() -> (tokio::sync::mpsc::UnboundedSender<Event>, tokio::task::JoinHandle<()>) {
     let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel::<Event>();
-    let printer = tokio::spawn(async move {
+    let h = tokio::spawn(async move {
         while let Some(ev) = rx.recv().await {
             match ev {
                 Event::AssistantText { turn, text } => {
@@ -172,12 +173,73 @@ async fn main() -> Result<()> {
                 }
                 Event::ToolResult { turn, name, ok, preview } => {
                     let mark = if ok { "ok" } else { "ERR" };
-                    println!("[turn {turn}] <- {name} [{mark}] {}", preview.lines().next().unwrap_or(""));
+                    println!(
+                        "[turn {turn}] <- {name} [{mark}] {}",
+                        preview.lines().next().unwrap_or("")
+                    );
                 }
             }
         }
     });
+    (tx, h)
+}
 
+fn read_user_line(prompt: &str) -> Result<Option<String>> {
+    print!("{prompt}");
+    std::io::stdout().flush().ok();
+    let mut buf = String::new();
+    let n = std::io::stdin().read_line(&mut buf)?;
+    if n == 0 {
+        return Ok(None); // EOF
+    }
+    let line = buf.trim().to_string();
+    if line.is_empty() {
+        return Ok(Some(String::new()));
+    }
+    Ok(Some(line))
+}
+
+#[tokio::main]
+async fn main() -> Result<()> {
+    let args = Args::parse();
+
+    let kind = args.provider.clone().unwrap_or_else(autodetect_provider);
+    let provider = build_provider(&args, kind.clone())?;
+
+    let positional = if args.task.is_empty() {
+        None
+    } else {
+        Some(args.task.join(" "))
+    };
+    let one_shot_prompt = args.prompt.clone().or(positional);
+
+    // TUI path keeps the old one-shot behaviour (needs a prompt).
+    if args.tui {
+        let prompt = one_shot_prompt
+            .clone()
+            .context("--tui requires a prompt (positional or --prompt)")?;
+        let session = if args.no_session {
+            None
+        } else {
+            Some(Session::create(
+                &args.root,
+                provider.name(),
+                provider.model(),
+                &prompt,
+            )?)
+        };
+        return tui::run(
+            args.root.clone(),
+            prompt,
+            args.max_turns,
+            args.allow_bash,
+            provider,
+            session,
+        )
+        .await;
+    }
+
+    let (tx, printer) = spawn_printer();
     let agent = Agent {
         max_turns: args.max_turns,
         allow_bash: args.allow_bash,
@@ -186,25 +248,112 @@ async fn main() -> Result<()> {
     };
 
     println!(
-        "kunai: root={} provider={}/{} max_turns={}",
+        "kunai {} · root={} provider={}/{} max_turns={} allow_bash={}",
+        env!("CARGO_PKG_VERSION"),
         std::fs::canonicalize(&args.root)?.display(),
         provider.name(),
         provider.model(),
-        args.max_turns
+        args.max_turns,
+        args.allow_bash
     );
-    let summary = agent.run(&args.prompt, session.as_ref()).await?;
-    drop(agent);
-    let _ = printer.await;
 
-    println!(
-        "summary: turns={} tool_calls={} tool_errors={} finished={}",
-        summary.turns, summary.tool_calls, summary.tool_errors, summary.finished
-    );
-    if !summary.finish_summary.is_empty() {
-        println!("finish: {}", summary.finish_summary);
+    match one_shot_prompt {
+        Some(prompt) => {
+            let session = if args.no_session {
+                None
+            } else {
+                Some(Session::create(
+                    &args.root,
+                    provider.name(),
+                    provider.model(),
+                    &prompt,
+                )?)
+            };
+            let summary = agent.run(&prompt, session.as_ref()).await?;
+            drop(agent);
+            let _ = printer.await;
+            println!(
+                "summary: turns={} tool_calls={} tool_errors={} finished={}",
+                summary.turns, summary.tool_calls, summary.tool_errors, summary.finished
+            );
+            if !summary.finish_summary.is_empty() {
+                println!("finish: {}", summary.finish_summary);
+            }
+            if let Some(s) = &session {
+                println!("session: {}", s.dir().display());
+            }
+        }
+        None => {
+            if matches!(kind, ProviderKind::Stub) && !args.script_demo {
+                eprintln!(
+                    "note: no ANTHROPIC_API_KEY / OPENAI_API_KEY in env — using the stub \
+                     provider. Set one, pass --provider, or use --script-demo."
+                );
+            }
+            println!(
+                "interactive mode. type a task and press enter. \
+                 blank line or ctrl-d exits. /exit, /quit also work."
+            );
+
+            let mut messages = vec![Message::system(SYSTEM_PROMPT)];
+            let mut session: Option<Session> = None;
+            let mut turn_cursor = 0usize;
+
+            loop {
+                let input = match read_user_line("\nyou> ") {
+                    Ok(Some(s)) => s,
+                    Ok(None) => {
+                        println!();
+                        break;
+                    }
+                    Err(e) => {
+                        eprintln!("input error: {e}");
+                        break;
+                    }
+                };
+                let line = input.trim();
+                if line.is_empty() {
+                    break;
+                }
+                if matches!(line, "/exit" | "/quit") {
+                    break;
+                }
+
+                if session.is_none() && !args.no_session {
+                    session = Some(Session::create(
+                        &args.root,
+                        provider.name(),
+                        provider.model(),
+                        line,
+                    )?);
+                }
+
+                let summary = match agent
+                    .run_continuation(&mut messages, line, session.as_ref(), turn_cursor)
+                    .await
+                {
+                    Ok(s) => s,
+                    Err(e) => {
+                        eprintln!("error: {e:#}");
+                        continue;
+                    }
+                };
+                turn_cursor += summary.turns;
+                println!(
+                    "— turns={} tool_calls={} tool_errors={} finished={}",
+                    summary.turns, summary.tool_calls, summary.tool_errors, summary.finished
+                );
+                if !summary.finish_summary.is_empty() {
+                    println!("finish: {}", summary.finish_summary);
+                }
+            }
+            drop(agent);
+            let _ = printer.await;
+            if let Some(s) = &session {
+                println!("session: {}", s.dir().display());
+            }
+        }
     }
-    if let Some(s) = &session {
-        println!("session: {}", s.dir().display());
-    }
+
     Ok(())
 }

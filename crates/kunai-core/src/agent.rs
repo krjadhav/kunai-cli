@@ -82,9 +82,24 @@ impl<'a> Agent<'a> {
     }
 
     pub async fn run(&self, prompt: &str, session: Option<&Session>) -> Result<RunSummary> {
+        let mut messages = vec![Message::system(SYSTEM_PROMPT)];
+        self.run_continuation(&mut messages, prompt, session, 0).await
+    }
+
+    /// Append `user_prompt` to `messages` and drive the tool loop until the
+    /// model calls `finish`, replies without tool calls, or `max_turns` is
+    /// reached. `start_turn` is the running turn count across prior
+    /// conversation sends so event/session turn numbers stay continuous.
+    pub async fn run_continuation(
+        &self,
+        messages: &mut Vec<Message>,
+        user_prompt: &str,
+        session: Option<&Session>,
+        start_turn: usize,
+    ) -> Result<RunSummary> {
+        messages.push(Message::user(user_prompt));
         let ctx = ToolCtx { ws: &self.ws, allow_bash: self.allow_bash, bash_timeout_secs: self.bash_timeout_secs };
         let schemas = tools::builtin_schemas(self.allow_bash);
-        let mut messages = vec![Message::system(SYSTEM_PROMPT), Message::user(prompt)];
 
         let mut total_tool_calls = 0usize;
         let mut tool_errors = 0usize;
@@ -93,7 +108,8 @@ impl<'a> Agent<'a> {
         let mut finished = false;
         let mut finish_summary = String::new();
 
-        for n in 1..=self.max_turns {
+        for step in 1..=self.max_turns {
+            let n = start_turn + step;
             provider_requests += 1;
             turns_run += 1;
             let reply = self

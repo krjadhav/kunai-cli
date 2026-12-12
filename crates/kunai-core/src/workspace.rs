@@ -131,7 +131,7 @@ mod tests {
         #[cfg(unix)]
         {
             std::os::unix::fs::symlink(outside.path(), tmp.path().join("outlink")).unwrap();
-            std::os::unix::fs::create_dir_all(tmp.path().join("nested")).unwrap();
+            std::fs::create_dir_all(tmp.path().join("nested")).unwrap();
             std::os::unix::fs::symlink(
                 outside.path(),
                 tmp.path().join("nested/outlink2"),

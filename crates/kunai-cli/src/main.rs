@@ -9,6 +9,7 @@
 //!   kunai --provider openai --base-url http://localhost:11434/v1 \
 //!         --model gemma4:e2b "add a README"       (local OpenAI-compatible server)
 
+mod interactive;
 mod tui;
 
 use std::io::Write;
@@ -72,6 +73,10 @@ struct Args {
     /// Full-screen Temporal-style dashboard with live panes.
     #[arg(long)]
     tui: bool,
+
+    /// Force plain stdin REPL even when attached to a tty.
+    #[arg(long)]
+    plain: bool,
 }
 
 #[derive(Clone, ValueEnum)]
@@ -79,6 +84,16 @@ enum ProviderKind {
     Stub,
     Openai,
     Anthropic,
+}
+
+impl ProviderKind {
+    fn as_str(&self) -> &'static str {
+        match self {
+            ProviderKind::Stub => "stub",
+            ProviderKind::Openai => "openai",
+            ProviderKind::Anthropic => "anthropic",
+        }
+    }
 }
 
 fn demo_script() -> Vec<StubTurn> {
@@ -199,7 +214,20 @@ fn read_user_line(prompt: &str) -> Result<Option<String>> {
     Ok(Some(line))
 }
 
-#[tokio::main]
+fn default_model_for(kind: &ProviderKind) -> String {
+    match kind {
+        ProviderKind::Anthropic => "claude-sonnet-4-5".into(),
+        ProviderKind::Openai => "gpt-4o-mini".into(),
+        ProviderKind::Stub => "stub".into(),
+    }
+}
+
+fn stdin_is_tty() -> bool {
+    use std::io::IsTerminal;
+    std::io::stdin().is_terminal()
+}
+
+#[tokio::main(flavor = "current_thread")]
 async fn main() -> Result<()> {
     let args = Args::parse();
 
@@ -237,6 +265,25 @@ async fn main() -> Result<()> {
             session,
         )
         .await;
+    }
+
+    // Default experience on a tty with no prompt: launch the interactive TUI.
+    if one_shot_prompt.is_none() && !args.plain && stdin_is_tty() {
+        let model = args
+            .model
+            .clone()
+            .or_else(|| std::env::var("KUNAI_MODEL").ok())
+            .unwrap_or_else(|| default_model_for(&kind));
+        let cfg = interactive::PaneCfg {
+            root: args.root.clone(),
+            provider_kind: kind.as_str().to_string(),
+            model,
+            base_url: args.base_url.clone(),
+            api_key: args.api_key.clone(),
+            allow_bash: args.allow_bash,
+            max_turns: args.max_turns,
+        };
+        return interactive::run(cfg).await;
     }
 
     let (tx, printer) = spawn_printer();

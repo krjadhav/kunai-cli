@@ -1,0 +1,33 @@
+name: verify
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+jobs:
+  rust:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - run: cargo test -p kunai-policy -p kunai-core
+
+  lean:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: leanprover/lean-action@v1
+        with:
+          use-elan: true
+      - run: ./scripts/fetch-aeneas.sh
+        working-directory: .
+      # Fetch prebuilt mathlib oleans (Aeneas depends on mathlib); building
+      # mathlib from source in CI is not practical.
+      - run: lake exe cache get || true
+        working-directory: verif
+      # Type-check the Aeneas-extracted kernel model and the proofs.
+      # Uses the committed generated files; regenerating them requires the
+      # charon/aeneas toolchain (see docs/verification.md).
+      - run: lake build
+        working-directory: verif

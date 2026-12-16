@@ -1,0 +1,18 @@
+[package]
+name = "kunai-policy"
+description = "Deterministic execution-policy kernel for the Kunai agent harness: lifecycle, budgets, circuit breakers, permissions, loop detection, durable replay"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+serde = { version = "1", features = ["derive"], optional = true }
+
+[dev-dependencies]
+serde_json = "1"
+
+[features]
+# Serialization for the durable journal. Disabled for the formal-verification
+# extraction build so the translated surface is pure std.
+default = ["journal"]
+journal = ["dep:serde"]

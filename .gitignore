@@ -6,3 +6,8 @@ bench/results/
 .local/README.md
 .local/
 *.log
+
+# policy-kernel extraction artifacts (regenerate with scripts/verify-kernel.sh;
+# the committed copies under verif/ are what CI checks)
+crates/kunai-policy/*.llbc
+crates/kunai-policy/*.lean

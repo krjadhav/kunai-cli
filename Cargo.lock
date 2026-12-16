@@ -3432,7 +3432,7 @@ dependencies = [
 
 [[package]]
 name = "kunai-cli"
-version = "0.5.0"
+version = "0.6.0"
 dependencies = [
  "anyhow",
  "chrono",
@@ -3453,11 +3453,12 @@ dependencies = [
 
 [[package]]
 name = "kunai-core"
-version = "0.5.0"
+version = "0.6.0"
 dependencies = [
  "anyhow",
  "async-trait",
  "chrono",
+ "kunai-policy",
  "mockito",
  "reqwest",
  "serde",
@@ -3468,7 +3469,7 @@ dependencies = [
 
 [[package]]
 name = "kunai-gpui"
-version = "0.5.0"
+version = "0.6.0"
 dependencies = [
  "anyhow",
  "gpui",
@@ -3477,8 +3478,16 @@ dependencies = [
 ]
 
 [[package]]
+name = "kunai-policy"
+version = "0.6.0"
+dependencies = [
+ "serde",
+ "serde_json",
+]
+
+[[package]]
 name = "kunai-temporal"
-version = "0.5.0"
+version = "0.6.0"
 dependencies = [
  "anyhow",
  "axum",
@@ -3486,6 +3495,7 @@ dependencies = [
  "clap",
  "futures",
  "kunai-core",
+ "kunai-policy",
  "serde",
  "serde_json",
  "temporalio-client",

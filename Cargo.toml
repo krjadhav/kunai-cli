@@ -5,10 +5,11 @@ members = [
     "crates/kunai-cli",
     "crates/kunai-temporal",
     "crates/kunai-gpui",
+    "crates/kunai-policy",
 ]
 
 [workspace.package]
-version = "0.5.0"
+version = "0.6.0"
 edition = "2021"
 license = "MIT"
 

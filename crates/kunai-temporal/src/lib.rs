@@ -17,6 +17,7 @@ use temporalio_sdk::{
     ActivityOptions, SyncWorkflowContext, WorkflowContext, WorkflowContextView, WorkflowResult,
     activities::{ActivityContext, ActivityError},
 };
+use temporalio_workflow::TimerOptions;
 
 use kunai_core::agent::SYSTEM_PROMPT;
 use kunai_core::provider::{
@@ -24,6 +25,9 @@ use kunai_core::provider::{
 };
 use kunai_core::tools;
 use kunai_core::workspace::Workspace;
+use kunai_policy::{
+    ActionKind, AgentStatus, DenyReason, Kernel, KernelEvent, PolicyConfig, StopReason, Verdict,
+};
 
 pub const TASK_QUEUE: &str = "kunai";
 pub const WORKFLOW_TYPE: &str = "kunai_session";
@@ -272,7 +276,15 @@ pub struct SessionResult {
     pub tool_errors: usize,
     pub finished: bool,
     pub finish_summary: String,
+    /// Honest stop reason in kernel vocabulary (`finished`, `budget exhausted`,
+    /// `model stopped`, `cancelled`, `failed`).
+    pub stop_reason: String,
 }
+
+/// Virtual heartbeat interval: the kernel's clock is fed a deterministic
+/// logical time (one minute per turn) so circuit-breaker cooldowns replay
+/// identically on every workflow replay.
+const VIRTUAL_TURN_MS: u64 = 60_000;
 
 #[workflow]
 pub struct KunaiSessionWorkflow {
@@ -286,12 +298,22 @@ pub struct KunaiSessionWorkflow {
     finished: bool,
     finish_summary: String,
     tool_log: Vec<ToolLogEntry>,
+    /// The verified policy kernel. Pure and deterministic, so it lives
+    /// directly in workflow state: Temporal's replay of the workflow is also
+    /// a replay of every admission decision, and the two replay guarantees
+    /// compose. Temporal history is this front-end's journal.
+    kernel: Kernel,
 }
 
 #[workflow_methods]
 impl KunaiSessionWorkflow {
     #[init]
     pub fn new(_ctx: &WorkflowContextView, input: SessionInput) -> Self {
+        let mut kernel = Kernel::new(PolicyConfig::for_harness(
+            input.allow_bash,
+            input.max_turns as u64,
+        ));
+        kernel.handle(KernelEvent::Start);
         Self {
             messages: vec![Message::system(SYSTEM_PROMPT), Message::user(input.prompt.clone())],
             status: "starting".into(),
@@ -302,6 +324,7 @@ impl KunaiSessionWorkflow {
             finished: false,
             finish_summary: String::new(),
             tool_log: Vec::new(),
+            kernel,
             input,
         }
     }
@@ -319,31 +342,135 @@ impl KunaiSessionWorkflow {
         // Tool activities are not retried by Temporal: failures are data for
         // the model (it sees the error and recovers), and redelivery of
         // side effects needs the idempotency path rather than blind retries.
+        // Bounded kernel-level retries (transient/timeout, idempotent tools)
+        // re-execute the activity explicitly below.
         let tool_retry = RetryPolicy::builder().maximum_attempts(1).build();
+        let circuit = ctx.state(|s| s.kernel.config().circuit);
 
+        let mut stop_early: Option<String> = None;
         for turn in 1..=max_turns {
+            let turn_u64 = turn as u64;
             ctx.state_mut(|s| {
                 s.turns = turn;
                 s.status = format!("turn {turn}: waiting for provider");
             });
-            let out = ctx
-                .execute_activity(
-                    KunaiActivities::provider_turn,
-                    ProviderTurnInput {
-                        config: ctx.state(|s| s.input.provider.clone()),
-                        messages: ctx.state(|s| s.messages.clone()),
-                        tool_schemas: schemas.clone(),
-                        stub_index: turn - 1,
+            // Deterministic logical clock for the kernel.
+            let halt = ctx.state_mut(|s| {
+                s.kernel
+                    .handle(KernelEvent::Heartbeat {
+                        now_ms: turn_u64.saturating_mul(VIRTUAL_TURN_MS),
+                    })
+                    .halt
+            });
+            if halt.is_some() {
+                break;
+            }
+
+            // --- provider request through the policy boundary ---
+            let pid = turn_u64.saturating_mul(1000);
+            let mut out = ProviderTurnOutput { text: String::new(), tool_calls: Vec::new() };
+            loop {
+                let resp = ctx.state_mut(|s| {
+                    s.kernel.handle(KernelEvent::Propose {
+                        id: pid,
+                        kind: ActionKind::Provider,
+                        tool: "provider".to_string(),
+                        arguments: turn.to_string(),
+                        idempotent: true,
+                        deps: Vec::new(),
+                    })
+                });
+                match resp.verdict {
+                    Some(Verdict::Approved { .. }) => break,
+                    Some(Verdict::Denied { reason: DenyReason::BudgetExhausted, .. }) => {
+                        stop_early = Some("budget exhausted".to_string());
+                        break;
+                    }
+                    Some(Verdict::Denied {
+                        reason: DenyReason::CircuitOpen, ..
+                    }) => {
+                        // Back off for the cooldown, then re-propose: the
+                        // breaker half-opens and admits one probe.
+                        ctx.timer(TimerOptions::builder(Duration::from_millis(circuit.cooldown_ms)).build()).await;
+                        ctx.state_mut(|s| {
+                            s.kernel.handle(KernelEvent::Heartbeat {
+                                now_ms: turn_u64
+                                    .saturating_mul(VIRTUAL_TURN_MS)
+                                    .saturating_add(circuit.cooldown_ms),
+                            });
+                        });
+                        continue;
+                    }
+                    Some(Verdict::Denied { reason, .. }) => {
+                        stop_early = Some(format!("provider request denied: {reason:?}"));
+                        break;
+                    }
+                    other => {
+                        stop_early = Some(format!("unexpected provider verdict: {other:?}"));
+                        break;
+                    }
+                }
+            }
+            if stop_early.is_some() {
+                break;
+            }
+
+            // Execute the admitted provider request; the kernel bounds
+            // re-attempts (per-action attempt limit plus the retry budget).
+            let messages = ctx.state(|s| s.messages.clone());
+            let config = ctx.state(|s| s.input.provider.clone());
+            loop {
+                let res = ctx
+                    .execute_activity(
+                        KunaiActivities::provider_turn,
+                        ProviderTurnInput {
+                            config: config.clone(),
+                            messages: messages.clone(),
+                            tool_schemas: schemas.clone(),
+                            stub_index: turn - 1,
+                        },
+                        ActivityOptions::with_start_to_close_timeout(activity_timeout)
+                            .retry_policy(provider_retry.clone())
+                            .build(),
+                    )
+                    .await;
+                let resp = ctx.state_mut(|s| {
+                    s.kernel.handle(match res {
+                        Ok(ref _out) => KernelEvent::Outcome {
+                            id: pid,
+                            ok: true,
+                            error: None,
+                            summary: None,
+                        },
+                        Err(ref e) => KernelEvent::Outcome {
+                            id: pid,
+                            ok: false,
+                            error: Some(format!("{e}")),
+                            summary: None,
+                        },
+                    })
+                });
+                match res {
+                    Ok(o) => {
+                        out = o;
+                        break;
+                    }
+                    Err(e) => match resp.verdict {
+                        Some(Verdict::Retry { .. }) => continue,
+                        _ => {
+                            stop_early = Some(format!("provider request failed: {e}"));
+                            break;
+                        }
                     },
-                    ActivityOptions::with_start_to_close_timeout(activity_timeout)
-                        .retry_policy(provider_retry.clone())
-                        .build(),
-                )
-                .await?;
+                }
+            }
             ctx.state_mut(|s| {
                 s.provider_requests += 1;
                 s.status = format!("turn {turn}: provider replied");
             });
+            if stop_early.is_some() {
+                break;
+            }
 
             let call_value = serde_json::json!(out.tool_calls.iter().map(|c| serde_json::json!({
                     "id": c.id,
@@ -352,26 +479,140 @@ impl KunaiSessionWorkflow {
                 })).collect::<Vec<_>>());
             ctx.state_mut(|s| s.messages.push(Message::assistant_tools(out.text.clone(), call_value)));
 
+            if out.tool_calls.is_empty() {
+                // Model answered without acting; stop to avoid burning turns.
+                ctx.state_mut(|s| {
+                    s.kernel.handle(KernelEvent::ModelDone);
+                });
+                break;
+            }
+
+            // Tool calls within a turn depend on the turn's earlier calls.
+            let mut deps: Vec<u64> = Vec::new();
             for (i, call) in out.tool_calls.iter().enumerate() {
                 ctx.state_mut(|s| s.status = format!("turn {turn}: running {}", call.name));
-                let res = ctx
-                    .execute_activity(
-                        KunaiActivities::run_tool,
-                        RunToolInput {
-                            root: ctx.state(|s| s.input.root.clone()),
-                            allow_bash,
+                let id = turn_u64.saturating_mul(1000).saturating_add(i as u64 + 1);
+                let resp = ctx.state_mut(|s| {
+                    s.kernel.handle(KernelEvent::Propose {
+                        id,
+                        kind: ActionKind::Tool,
+                        tool: call.name.clone(),
+                        arguments: call.arguments.clone(),
+                        idempotent: call.name != "bash",
+                        deps: deps.clone(),
+                    })
+                });
+                let admitted = match resp.verdict {
+                    Some(Verdict::Approved { .. }) => true,
+                    Some(Verdict::RequireApproval { nonce, fingerprint, .. }) => {
+                        // No human operator is wired into the durable path:
+                        // fail closed and let the model see the denial.
+                        let r2 = ctx.state_mut(|s| {
+                            s.kernel.handle(KernelEvent::DecideApproval {
+                                nonce,
+                                id,
+                                fingerprint,
+                                granted: false,
+                            })
+                        });
+                        let _ = r2;
+                        false
+                    }
+                    _ => false,
+                };
+                let (res, _ok) = if admitted {
+                    let root = ctx.state(|s| s.input.root.clone());
+                    // Bounded kernel retries for transient/timeout failures
+                    // of idempotent tools: re-execute the activity per Retry
+                    // verdict, exactly like the in-process driver.
+                    let outcome = loop {
+                        let attempt = ctx
+                            .execute_activity(
+                                KunaiActivities::run_tool,
+                                RunToolInput {
+                                    root: root.clone(),
+                                    allow_bash,
+                                    id: call.id.clone(),
+                                    name: call.name.clone(),
+                                    arguments: call.arguments.clone(),
+                                },
+                                ActivityOptions::with_start_to_close_timeout(Duration::from_secs(120))
+                                    .retry_policy(tool_retry.clone())
+                                    // Stable id: replay and retries reference the same
+                                    // logical tool call, and history stays readable.
+                                    .activity_id(format!("kunai-t{turn}-tool-{i}"))
+                                    .build(),
+                            )
+                            .await;
+                        let resp = ctx.state_mut(|s| {
+                            s.kernel.handle(match attempt {
+                                Ok(ref _r) => KernelEvent::Outcome {
+                                    id,
+                                    ok: true,
+                                    error: None,
+                                    summary: None,
+                                },
+                                Err(ref e) => KernelEvent::Outcome {
+                                    id,
+                                    ok: false,
+                                    error: Some(format!("{e}")),
+                                    summary: None,
+                                },
+                            })
+                        });
+                        match attempt {
+                            Ok(r) => break (r, true),
+                            Err(e) => {
+                                let fallback = (
+                                    RunToolOutput {
+                                        id: call.id.clone(),
+                                        name: call.name.clone(),
+                                        result: format!("error: {e}"),
+                                        ok: false,
+                                    },
+                                    false,
+                                );
+                                if !matches!(resp.verdict, Some(Verdict::Retry { .. })) {
+                                    break fallback;
+                                }
+                            }
+                        }
+                    };
+                    outcome
+                } else {
+                    let text = match resp.verdict {
+                        Some(Verdict::Denied { reason, .. }) => match reason {
+                            DenyReason::Permission => {
+                                "error: action denied by permission policy".to_string()
+                            }
+                            DenyReason::CircuitOpen => {
+                                "error: resource circuit breaker is open".to_string()
+                            }
+                            DenyReason::BudgetExhausted => "error: run budget exhausted".to_string(),
+                            other => format!("error: action denied: {other:?}"),
+                        },
+                        Some(Verdict::RejectedLoop { .. }) => {
+                            "error: identical call rejected: too many repetitions".to_string()
+                        }
+                        Some(Verdict::RequireApproval { .. }) => {
+                            "error: action requires approval; none granted in this session".to_string()
+                        }
+                        Some(Verdict::Deferred { missing, .. }) => {
+                            format!("error: deferred: dependencies {missing:?} incomplete")
+                        }
+                        _ => "error: action not admitted by policy".to_string(),
+                    };
+                    (
+                        RunToolOutput {
                             id: call.id.clone(),
                             name: call.name.clone(),
-                            arguments: call.arguments.clone(),
+                            result: text,
+                            ok: false,
                         },
-                        ActivityOptions::with_start_to_close_timeout(Duration::from_secs(120))
-                            .retry_policy(tool_retry.clone())
-                            // Stable id: replay and retries reference the same
-                            // logical tool call, and history stays readable.
-                            .activity_id(format!("kunai-t{turn}-tool-{i}"))
-                            .build(),
+                        false,
                     )
-                    .await?;
+                };
+                deps.push(id);
                 ctx.state_mut(|s| {
                     s.tool_calls += 1;
                     if !res.ok {
@@ -389,34 +630,39 @@ impl KunaiSessionWorkflow {
             }
 
             if out.tool_calls.iter().any(|c| c.name == "finish") {
-                let summary = out
-                    .tool_calls
-                    .iter()
-                    .find(|c| c.name == "finish")
-                    .and_then(|c| serde_json::from_str::<serde_json::Value>(&c.arguments).ok())
-                    .and_then(|v| v["summary"].as_str().map(str::to_string))
-                    .unwrap_or_default();
-                ctx.state_mut(|s| {
-                    s.finished = true;
-                    s.finish_summary = summary;
-                    s.status = "finished".into();
-                });
-                break;
-            }
-            if out.tool_calls.is_empty() {
-                // Model answered without acting; stop to avoid burning turns.
-                ctx.state_mut(|s| {
-                    s.finished = true;
-                    s.finish_summary = out.text.clone();
-                    s.status = "finished (no tool calls)".into();
-                });
+                ctx.state_mut(|s| s.status = "finish requested".into());
                 break;
             }
         }
-        let done = ctx.state(|s| s.finished);
-        if !done {
-            ctx.state_mut(|s| s.status = format!("stopped: turn budget {} exhausted", max_turns));
-        }
+
+        // Wind down through the kernel: it refuses while work is unresolved
+        // (mandatory completion) and records the honest stop reason.
+        let stopped = ctx.state_mut(|s| s.kernel.handle(KernelEvent::RequestStop));
+        let stop_reason = ctx.state(|s| s.kernel.stop_reason());
+        let summary = ctx.state(|s| s.kernel.finish_summary().to_string());
+        let finished = matches!(
+            stop_reason,
+            StopReason::Finished | StopReason::ModelStopped
+        ) && stopped.status == AgentStatus::Completed;
+        let reason_text = match stop_reason {
+            StopReason::Finished => "finished".to_string(),
+            StopReason::BudgetExhausted => "budget exhausted".to_string(),
+            StopReason::ModelStopped => "model stopped".to_string(),
+            StopReason::Cancelled => "cancelled".to_string(),
+            StopReason::Failed => "failed".to_string(),
+            StopReason::NotStopped => stop_early.unwrap_or_else(|| "stopped".to_string()),
+        };
+        ctx.state_mut(|s| {
+            s.finished = finished;
+            if stop_reason == StopReason::Finished {
+                s.finish_summary = summary.clone();
+            }
+            s.status = if finished {
+                "finished".to_string()
+            } else {
+                format!("stopped: {reason_text}")
+            };
+        });
 
         Ok(ctx.state(|s| SessionResult {
             turns: s.turns,
@@ -424,6 +670,7 @@ impl KunaiSessionWorkflow {
             tool_errors: s.tool_errors,
             finished: s.finished,
             finish_summary: s.finish_summary.clone(),
+            stop_reason: reason_text,
         }))
     }
 

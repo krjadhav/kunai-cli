@@ -6,6 +6,7 @@
 //! GPUI, Temporal worker) embed it.
 
 pub mod agent;
+pub mod policy;
 pub mod provider;
 pub mod session;
 pub mod tools;

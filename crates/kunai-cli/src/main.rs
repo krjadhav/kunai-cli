@@ -324,8 +324,9 @@ async fn main() -> Result<()> {
             drop(agent);
             let _ = printer.await;
             println!(
-                "summary: turns={} tool_calls={} tool_errors={} finished={}",
-                summary.turns, summary.tool_calls, summary.tool_errors, summary.finished
+                "summary: turns={} tool_calls={} tool_errors={} finished={} ({})",
+                summary.turns, summary.tool_calls, summary.tool_errors, summary.finished,
+                summary.stop_reason
             );
             if !summary.finish_summary.is_empty() {
                 println!("finish: {}", summary.finish_summary);
@@ -391,8 +392,9 @@ async fn main() -> Result<()> {
                 };
                 turn_cursor += summary.turns;
                 println!(
-                    "— turns={} tool_calls={} tool_errors={} finished={}",
-                    summary.turns, summary.tool_calls, summary.tool_errors, summary.finished
+                    "— turns={} tool_calls={} tool_errors={} finished={} ({})",
+                    summary.turns, summary.tool_calls, summary.tool_errors, summary.finished,
+                    summary.stop_reason
                 );
                 if !summary.finish_summary.is_empty() {
                     println!("finish: {}", summary.finish_summary);

@@ -220,15 +220,16 @@ impl Tool for Grep {
         "grep"
     }
     fn description(&self) -> &'static str {
-        "Search files under the workspace for a literal string. Returns matching lines with path:line. Discovered .git, target and node_modules directories are skipped; pass path pointing into one to search it explicitly."
+        "Search files under the workspace for a literal string. Returns matching lines with path:line. Skips .git/target/node_modules subdirectories (pass an explicit path to search them) and stops after scanning max_bytes total (default 16 MB), reporting truncation when it does."
     }
     fn schema(&self) -> Value {
         json!({
             "type": "object",
             "properties": {
                 "pattern": { "type": "string" },
-                "path": { "type": "string", "description": "subdir to search, default whole workspace (skipping discovered .git/target/node_modules; an explicit path into one of those searches it)" },
-                "max_results": { "type": "integer" }
+                "path": { "type": "string", "description": "subdir to search, default whole workspace" },
+                "max_results": { "type": "integer" },
+                "max_bytes": { "type": "integer", "description": "cap on total bytes scanned, default 16000000, clamped to 1..=64000000" }
             },
             "required": ["pattern"]
         })
@@ -237,11 +238,24 @@ impl Tool for Grep {
         let pattern = arg(args, "pattern")?;
         let base = ctx.ws.resolve(args["path"].as_str().unwrap_or("."))?;
         let max = args["max_results"].as_u64().unwrap_or(50) as usize;
+        // Per-file (1 MB) and per-result caps still allow unbounded total
+        // work when the needle is absent or rare: every file is read.
+        // Bound the total bytes scanned; the caller can raise the cap
+        // (to 64 MB) or narrow `path` when truncation is reported.
+        let max_bytes = args["max_bytes"]
+            .as_u64()
+            .unwrap_or(16_000_000)
+            .clamp(1, 64_000_000);
         let mut hits = 0usize;
+        let mut scanned: u64 = 0;
+        let mut truncated: Option<String> = None;
         let mut out = Vec::new();
         let mut stack = vec![base];
-        while let Some(dir) = stack.pop() {
+        'walk: while let Some(dir) = stack.pop() {
             if hits >= max {
+                truncated = Some(format!(
+                    "[truncated: stopped at max_results={max}; more matches may exist]"
+                ));
                 break;
             }
             let mut entries = match tokio::fs::read_dir(&dir).await {
@@ -250,7 +264,10 @@ impl Tool for Grep {
             };
             while let Some(e) = entries.next_entry().await? {
                 if hits >= max {
-                    break;
+                    truncated = Some(format!(
+                        "[truncated: stopped at max_results={max}; more matches may exist]"
+                    ));
+                    break 'walk;
                 }
                 let p = e.path();
                 let ft = e.file_type().await?;
@@ -263,7 +280,20 @@ impl Tool for Grep {
                     ) {
                         stack.push(p);
                     }
-                } else if ft.is_file() && p.metadata().map(|m| m.len()).unwrap_or(0) < 1_000_000 {
+                } else if ft.is_file() {
+                    let len = p.metadata().map(|m| m.len()).unwrap_or(0);
+                    if len >= 1_000_000 {
+                        continue;
+                    }
+                    // Checked before reading, so scanned can overshoot the
+                    // cap by at most one file (< 1 MB).
+                    if scanned >= max_bytes {
+                        truncated = Some(format!(
+                            "[truncated: stopped after scanning {scanned} bytes (max_bytes={max_bytes}); results may be incomplete — narrow `path` or raise `max_bytes`]"
+                        ));
+                        break 'walk;
+                    }
+                    scanned += len;
                     let Ok(text) = tokio::fs::read_to_string(&p).await else {
                         continue; // binary or non-UTF8
                     };
@@ -289,10 +319,13 @@ impl Tool for Grep {
                 }
             }
         }
-        if out.is_empty() {
-            Ok("no matches".into())
-        } else {
-            Ok(out.join("\n"))
+        // A truncated scan must never read as a complete one: partial
+        // hits and "no matches" both carry the truncation marker.
+        match (out.is_empty(), truncated) {
+            (true, None) => Ok("no matches".into()),
+            (true, Some(t)) => Ok(format!("no matches in scanned portion\n{t}")),
+            (false, None) => Ok(out.join("\n")),
+            (false, Some(t)) => Ok(format!("{}\n{t}", out.join("\n"))),
         }
     }
 }
@@ -388,6 +421,91 @@ mod tests {
         let out = dispatch(&ctx(&ws), "grep", &json!({"pattern": "needle"})).await.unwrap();
         assert!(out.contains("a.rs:1:"), "{out}");
         assert!(!out.contains("b.rs"), "{out}");
+    }
+
+    #[tokio::test]
+    async fn grep_total_bytes_cap_truncates_and_says_so() {
+        let tmp = tempfile::tempdir().unwrap();
+        // 10 files of 101 bytes each, every one matching.
+        let body = format!("needle {}\n", "x".repeat(93));
+        assert_eq!(body.len(), 101);
+        for f in 0..10 {
+            std::fs::write(tmp.path().join(format!("f{f}.rs")), &body).unwrap();
+        }
+        let ws = Workspace::new(tmp.path()).unwrap();
+
+        // Cap below the corpus size: some hits, but not all, and the
+        // truncation must be reported rather than silently partial.
+        let out = dispatch(
+            &ctx(&ws),
+            "grep",
+            &json!({"pattern": "needle", "max_bytes": 150}),
+        )
+        .await
+        .unwrap();
+        let hits = out.lines().filter(|l| l.contains(":1:")).count();
+        assert!((1..10).contains(&hits), "hits={hits} out={out}");
+        assert!(out.contains("[truncated"), "{out}");
+
+        // No matches within the scanned portion must not read as a
+        // definitive "no matches" for the whole tree.
+        let out = dispatch(
+            &ctx(&ws),
+            "grep",
+            &json!({"pattern": "absent", "max_bytes": 150}),
+        )
+        .await
+        .unwrap();
+        assert!(out.contains("no matches in scanned"), "{out}");
+        assert!(out.contains("[truncated"), "{out}");
+
+        // Cap above the corpus size: complete results, no marker.
+        let out = dispatch(
+            &ctx(&ws),
+            "grep",
+            &json!({"pattern": "needle", "max_bytes": 1_000_000}),
+        )
+        .await
+        .unwrap();
+        assert_eq!(out.lines().filter(|l| l.contains(":1:")).count(), 10, "{out}");
+        assert!(!out.contains("[truncated"), "{out}");
+    }
+
+    /// 6,000 files (~3.9 KB each, ~23.5 MB total), needle absent, so the
+    /// scan cannot stop early on max_results. Interleaves a capped scan
+    /// (max_bytes=2 MB) with an effectively uncapped one (64 MB) so VM
+    /// contention hits both. Run:
+    /// cargo test --release -p kunai-core grep_cap_bench -- --ignored --nocapture
+    #[tokio::test]
+    #[ignore]
+    async fn grep_cap_bench() {
+        let tmp = tempfile::tempdir().unwrap();
+        let body = "fn example() { let x = compute_something(42); }\n".repeat(80);
+        for d in 0..40 {
+            let dir = tmp.path().join(format!("src{d}"));
+            std::fs::create_dir_all(&dir).unwrap();
+            for f in 0..150 {
+                std::fs::write(dir.join(format!("f{f}.rs")), &body).unwrap();
+            }
+        }
+        let ws = Workspace::new(tmp.path()).unwrap();
+        for trial in 0..5 {
+            for (label, max_bytes) in [("uncapped", 64_000_000u64), ("capped2mb", 2_000_000)] {
+                let t0 = std::time::Instant::now();
+                let out = dispatch(
+                    &ctx(&ws),
+                    "grep",
+                    &json!({"pattern": "needle_absent_xyz", "max_bytes": max_bytes}),
+                )
+                .await
+                .unwrap();
+                println!(
+                    "trial {trial} {label}: {:?} truncated={}",
+                    t0.elapsed(),
+                    out.contains("[truncated")
+                );
+            }
+        }
     }
 
     /// 2,000 source files (~4 KB each, needle in 5) plus a target/ tree of

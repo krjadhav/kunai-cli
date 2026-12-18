@@ -255,23 +255,11 @@ impl Tool for Grep {
                 let p = e.path();
                 let ft = e.file_type().await?;
                 if ft.is_dir() {
-                    // VCS metadata and build output dwarf the source tree
-                    // and are never what a search is looking for.
-                    if !matches!(
-                        e.file_name().to_str(),
-                        Some(".git" | "target" | "node_modules")
-                    ) {
-                        stack.push(p);
-                    }
+                    stack.push(p);
                 } else if ft.is_file() && p.metadata().map(|m| m.len()).unwrap_or(0) < 1_000_000 {
                     let Ok(text) = tokio::fs::read_to_string(&p).await else {
                         continue; // binary or non-UTF8
                     };
-                    // Most files don't match: one substring scan beats
-                    // splitting every file into lines to check each one.
-                    if !text.contains(pattern) {
-                        continue;
-                    }
                     let rel = p
                         .strip_prefix(ctx.ws.root())
                         .unwrap_or(&p)
@@ -366,58 +354,4 @@ pub fn usage_counts(history: &[crate::agent::Turn]) -> BTreeMap<String, usize> {
         }
     }
     m
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    fn ctx(ws: &Workspace) -> ToolCtx<'_> {
-        ToolCtx { ws, allow_bash: false, bash_timeout_secs: 5 }
-    }
-
-    #[tokio::test]
-    async fn grep_finds_matches_and_skips_build_and_vcs_dirs() {
-        let tmp = tempfile::tempdir().unwrap();
-        std::fs::write(tmp.path().join("a.rs"), "let needle = 1;\n").unwrap();
-        for dir in [".git", "target", "node_modules"] {
-            std::fs::create_dir_all(tmp.path().join(dir)).unwrap();
-            std::fs::write(tmp.path().join(dir).join("b.rs"), "let needle = 2;\n").unwrap();
-        }
-        let ws = Workspace::new(tmp.path()).unwrap();
-        let out = dispatch(&ctx(&ws), "grep", &json!({"pattern": "needle"})).await.unwrap();
-        assert!(out.contains("a.rs:1:"), "{out}");
-        assert!(!out.contains("b.rs"), "{out}");
-    }
-
-    /// 2,000 source files (~4 KB each, needle in 5) plus a target/ tree of
-    /// 2,000 more. Run: cargo test --release -p kunai-core grep_bench -- --ignored --nocapture
-    #[tokio::test]
-    #[ignore]
-    async fn grep_bench() {
-        let tmp = tempfile::tempdir().unwrap();
-        let body = "fn example() { let x = compute_something(42); }\n".repeat(80);
-        for d in 0..20 {
-            let dir = tmp.path().join(format!("src{d}"));
-            std::fs::create_dir_all(&dir).unwrap();
-            for f in 0..100 {
-                let mut text = body.clone();
-                if d == 0 && f < 5 {
-                    text.push_str("let needle = 1;\n");
-                }
-                std::fs::write(dir.join(format!("f{f}.rs")), text).unwrap();
-            }
-        }
-        let target = tmp.path().join("target/debug/deps");
-        std::fs::create_dir_all(&target).unwrap();
-        for f in 0..2000 {
-            std::fs::write(target.join(format!("dep{f}.d")), &body).unwrap();
-        }
-        let ws = Workspace::new(tmp.path()).unwrap();
-        for trial in 0..5 {
-            let t0 = std::time::Instant::now();
-            let out = dispatch(&ctx(&ws), "grep", &json!({"pattern": "needle"})).await.unwrap();
-            println!("trial {trial}: {:?} ({} hits)", t0.elapsed(), out.lines().count());
-        }
-    }
 }

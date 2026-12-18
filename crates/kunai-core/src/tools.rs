@@ -220,14 +220,14 @@ impl Tool for Grep {
         "grep"
     }
     fn description(&self) -> &'static str {
-        "Search files under the workspace for a literal string. Returns matching lines with path:line."
+        "Search files under the workspace for a literal string. Returns matching lines with path:line. Discovered .git, target and node_modules directories are skipped; pass path pointing into one to search it explicitly."
     }
     fn schema(&self) -> Value {
         json!({
             "type": "object",
             "properties": {
                 "pattern": { "type": "string" },
-                "path": { "type": "string", "description": "subdir to search, default whole workspace" },
+                "path": { "type": "string", "description": "subdir to search, default whole workspace (skipping discovered .git/target/node_modules; an explicit path into one of those searches it)" },
                 "max_results": { "type": "integer" }
             },
             "required": ["pattern"]

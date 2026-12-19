@@ -213,6 +213,52 @@ impl Tool for ListDir {
     }
 }
 
+/// How many files grep scans concurrently. The CLI runs a
+/// current_thread runtime (cheap for swarm use), so scan tasks go to
+/// tokio's blocking pool, where read + UTF-8 validation + substring
+/// scan genuinely overlap. `KUNAI_GREP_CONCURRENCY=1` pins grep back
+/// to one file at a time (swarm hosts, A/B measurement).
+fn grep_concurrency() -> usize {
+    std::env::var("KUNAI_GREP_CONCURRENCY")
+        .ok()
+        .and_then(|v| v.parse().ok())
+        .unwrap_or(16)
+        .clamp(1, 64)
+}
+
+/// Scan one file for `pattern`, collecting at most `limit` hit lines.
+/// Returns the hits and whether further matching lines were left
+/// uncollected. Non-UTF8/unreadable files yield no hits.
+fn grep_scan_file(
+    path: std::path::PathBuf,
+    rel: String,
+    pattern: String,
+    limit: usize,
+) -> (Vec<String>, bool) {
+    let Ok(text) = std::fs::read_to_string(&path) else {
+        return (Vec::new(), false); // binary or non-UTF8
+    };
+    // Most files don't match: one substring scan beats splitting every
+    // file into lines to check each one.
+    if !text.contains(&pattern) {
+        return (Vec::new(), false);
+    }
+    let mut hits = Vec::new();
+    for (i, line) in text.lines().enumerate() {
+        if line.contains(&pattern) {
+            if hits.len() >= limit {
+                return (hits, true);
+            }
+            hits.push(format!(
+                "{rel}:{}: {}",
+                i + 1,
+                line.chars().take(200).collect::<String>()
+            ));
+        }
+    }
+    (hits, false)
+}
+
 struct Grep;
 #[async_trait]
 impl Tool for Grep {
@@ -235,7 +281,7 @@ impl Tool for Grep {
         })
     }
     async fn run(&self, ctx: &ToolCtx, args: &Value) -> Result<String> {
-        let pattern = arg(args, "pattern")?;
+        let pattern = arg(args, "pattern")?.to_string();
         let base = ctx.ws.resolve(args["path"].as_str().unwrap_or("."))?;
         let max = args["max_results"].as_u64().unwrap_or(50) as usize;
         // Per-file (1 MB) and per-result caps still allow unbounded total
@@ -246,29 +292,47 @@ impl Tool for Grep {
             .as_u64()
             .unwrap_or(16_000_000)
             .clamp(1, 64_000_000);
+        let max_results_marker =
+            format!("[truncated: stopped at max_results={max}; more matches may exist]");
         let mut hits = 0usize;
         let mut scanned: u64 = 0;
         let mut truncated: Option<String> = None;
         let mut out = Vec::new();
+        // Walk and scan in batches of `concurrency` files: the walk
+        // (and its max_bytes accounting) stays sequential, so the byte
+        // bound is exactly as before, while each batch's reads/scans
+        // overlap on the blocking pool. Batch results are folded back
+        // in walk order, so output order matches a sequential scan.
+        // The one looseness: filling max_results mid-batch may read up
+        // to `concurrency - 1` files past the last needed hit.
+        let concurrency = grep_concurrency();
         let mut stack = vec![base];
-        'walk: while let Some(dir) = stack.pop() {
-            if hits >= max {
-                truncated = Some(format!(
-                    "[truncated: stopped at max_results={max}; more matches may exist]"
-                ));
-                break;
-            }
-            let mut entries = match tokio::fs::read_dir(&dir).await {
-                Ok(e) => e,
-                Err(_) => continue,
-            };
-            while let Some(e) = entries.next_entry().await? {
-                if hits >= max {
-                    truncated = Some(format!(
-                        "[truncated: stopped at max_results={max}; more matches may exist]"
-                    ));
-                    break 'walk;
+        let mut entries: Option<tokio::fs::ReadDir> = None;
+        let mut walk_done = false;
+        if max == 0 {
+            truncated = Some(max_results_marker.clone());
+            walk_done = true;
+        }
+        while !walk_done {
+            let mut batch: Vec<(std::path::PathBuf, String)> =
+                Vec::with_capacity(concurrency);
+            while batch.len() < concurrency {
+                if entries.is_none() {
+                    match stack.pop() {
+                        Some(dir) => match tokio::fs::read_dir(&dir).await {
+                            Ok(e) => entries = Some(e),
+                            Err(_) => continue,
+                        },
+                        None => {
+                            walk_done = true;
+                            break;
+                        }
+                    }
                 }
+                let Some(e) = entries.as_mut().unwrap().next_entry().await? else {
+                    entries = None;
+                    continue;
+                };
                 let p = e.path();
                 let ft = e.file_type().await?;
                 if ft.is_dir() {
@@ -285,37 +349,59 @@ impl Tool for Grep {
                     if len >= 1_000_000 {
                         continue;
                     }
-                    // Checked before reading, so scanned can overshoot the
-                    // cap by at most one file (< 1 MB).
+                    // Checked before dispatch, so scanned can overshoot
+                    // the cap by at most one file (< 1 MB), as before.
                     if scanned >= max_bytes {
                         truncated = Some(format!(
                             "[truncated: stopped after scanning {scanned} bytes (max_bytes={max_bytes}); results may be incomplete — narrow `path` or raise `max_bytes`]"
                         ));
-                        break 'walk;
+                        walk_done = true;
+                        break;
                     }
                     scanned += len;
-                    let Ok(text) = tokio::fs::read_to_string(&p).await else {
-                        continue; // binary or non-UTF8
-                    };
-                    // Most files don't match: one substring scan beats
-                    // splitting every file into lines to check each one.
-                    if !text.contains(pattern) {
-                        continue;
-                    }
                     let rel = p
                         .strip_prefix(ctx.ws.root())
                         .unwrap_or(&p)
                         .display()
                         .to_string();
-                    for (i, line) in text.lines().enumerate() {
-                        if line.contains(pattern) {
-                            hits += 1;
-                            out.push(format!("{rel}:{}: {}", i + 1, line.chars().take(200).collect::<String>()));
-                            if hits >= max {
-                                break;
-                            }
-                        }
+                    batch.push((p, rel));
+                }
+            }
+            if batch.is_empty() {
+                break;
+            }
+            let n = batch.len();
+            let mut set = tokio::task::JoinSet::new();
+            for (idx, (p, rel)) in batch.into_iter().enumerate() {
+                let pattern = pattern.clone();
+                set.spawn_blocking(move || (idx, grep_scan_file(p, rel, pattern, max)));
+            }
+            let mut results: Vec<Option<(Vec<String>, bool)>> =
+                (0..n).map(|_| None).collect();
+            while let Some(joined) = set.join_next().await {
+                let (idx, r) = joined?;
+                results[idx] = Some(r);
+            }
+            let results: Vec<(Vec<String>, bool)> =
+                results.into_iter().map(Option::unwrap).collect();
+            for (i, (file_hits, more_in_file)) in results.iter().enumerate() {
+                let take = file_hits.len().min(max - hits);
+                out.extend(file_hits[..take].iter().cloned());
+                hits += take;
+                if hits >= max {
+                    // Say so only if more matches are known or possible:
+                    // uncollected/discarded hits in this file, hits left
+                    // in this batch, or an unfinished walk. A quota
+                    // filled exactly as the tree ends is a complete
+                    // result, not a truncation.
+                    let more_known = *more_in_file
+                        || take < file_hits.len()
+                        || results[i + 1..].iter().any(|(h, _)| !h.is_empty());
+                    if truncated.is_none() && (more_known || !walk_done) {
+                        truncated = Some(max_results_marker.clone());
                     }
+                    walk_done = true;
+                    break;
                 }
             }
         }
@@ -506,6 +592,127 @@ mod tests {
                 );
             }
         }
+    }
+
+    #[tokio::test]
+    async fn grep_max_results_exact_end_and_binary_skip() {
+        let tmp = tempfile::tempdir().unwrap();
+        for f in 0..10 {
+            std::fs::write(tmp.path().join(format!("f{f}.rs")), "needle\n").unwrap();
+        }
+        // Non-UTF8 file containing the needle bytes: skipped, not fatal.
+        std::fs::write(tmp.path().join("bin.dat"), b"\xff\xfe needle \xff").unwrap();
+        let ws = Workspace::new(tmp.path()).unwrap();
+
+        // Quota filled exactly as the tree ends: complete, no marker.
+        let out = dispatch(
+            &ctx(&ws),
+            "grep",
+            &json!({"pattern": "needle", "max_results": 10}),
+        )
+        .await
+        .unwrap();
+        assert_eq!(out.lines().filter(|l| l.contains(":1:")).count(), 10, "{out}");
+        assert!(!out.contains("bin.dat"), "{out}");
+        assert!(!out.contains("[truncated"), "{out}");
+
+        // Quota filled with matches remaining: capped and says so.
+        let out = dispatch(
+            &ctx(&ws),
+            "grep",
+            &json!({"pattern": "needle", "max_results": 9}),
+        )
+        .await
+        .unwrap();
+        assert_eq!(out.lines().filter(|l| l.contains(":1:")).count(), 9, "{out}");
+        assert!(out.contains("[truncated"), "{out}");
+    }
+
+    #[tokio::test]
+    async fn grep_output_order_stable_across_runs_despite_size_skew() {
+        let tmp = tempfile::tempdir().unwrap();
+        // 40 matching files (> one parallel batch), sizes skewed so
+        // concurrent scans would finish out of walk order if completion
+        // order leaked into the output.
+        for f in 0..40 {
+            let pad = "x".repeat((40 - f) * 4_000);
+            std::fs::write(
+                tmp.path().join(format!("f{f:02}.rs")),
+                format!("{pad}\nneedle {f}\n"),
+            )
+            .unwrap();
+        }
+        let ws = Workspace::new(tmp.path()).unwrap();
+        let args = json!({"pattern": "needle", "max_results": 100});
+        let first = dispatch(&ctx(&ws), "grep", &args).await.unwrap();
+        assert_eq!(first.lines().count(), 40, "{first}");
+        for _ in 0..3 {
+            let again = dispatch(&ctx(&ws), "grep", &args).await.unwrap();
+            assert_eq!(again, first);
+        }
+    }
+
+    /// Absent needle over 6,000 files (~3.9 KB each, ~23.5 MB, uncapped)
+    /// plus a frequent needle (every file matches, default max_results
+    /// stops the scan early). Interleaves KUNAI_GREP_CONCURRENCY=1 and
+    /// =16, alternating order per trial, so VM contention hits both.
+    /// Run alone (env var is process-wide):
+    /// cargo test --release -p kunai-core grep_parallel_bench -- --ignored --nocapture --test-threads=1
+    #[tokio::test]
+    #[ignore]
+    async fn grep_parallel_bench() {
+        let body = "fn example() { let x = compute_something(42); }\n".repeat(80);
+        let absent = tempfile::tempdir().unwrap();
+        for d in 0..40 {
+            let dir = absent.path().join(format!("src{d}"));
+            std::fs::create_dir_all(&dir).unwrap();
+            for f in 0..150 {
+                std::fs::write(dir.join(format!("f{f}.rs")), &body).unwrap();
+            }
+        }
+        let absent_ws = Workspace::new(absent.path()).unwrap();
+
+        let frequent = tempfile::tempdir().unwrap();
+        let fbody = format!("{body}let needle = 1;\n");
+        for d in 0..20 {
+            let dir = frequent.path().join(format!("src{d}"));
+            std::fs::create_dir_all(&dir).unwrap();
+            for f in 0..100 {
+                std::fs::write(dir.join(format!("f{f}.rs")), &fbody).unwrap();
+            }
+        }
+        let frequent_ws = Workspace::new(frequent.path()).unwrap();
+
+        for trial in 0..5 {
+            let order: [usize; 2] = if trial % 2 == 0 { [1, 16] } else { [16, 1] };
+            for conc in order {
+                std::env::set_var("KUNAI_GREP_CONCURRENCY", conc.to_string());
+                let t0 = std::time::Instant::now();
+                let out = dispatch(
+                    &ctx(&absent_ws),
+                    "grep",
+                    &json!({"pattern": "needle_absent_xyz", "max_bytes": 64_000_000u64}),
+                )
+                .await
+                .unwrap();
+                assert_eq!(out, "no matches");
+                println!(
+                    "trial {trial} absent conc={conc}: {:.1}ms",
+                    t0.elapsed().as_secs_f64() * 1e3
+                );
+                let t0 = std::time::Instant::now();
+                let out = dispatch(&ctx(&frequent_ws), "grep", &json!({"pattern": "needle"}))
+                    .await
+                    .unwrap();
+                assert_eq!(out.lines().filter(|l| l.contains(":81:")).count(), 50, "{out}");
+                assert!(out.contains("[truncated"), "{out}");
+                println!(
+                    "trial {trial} frequent conc={conc}: {:.1}ms",
+                    t0.elapsed().as_secs_f64() * 1e3
+                );
+            }
+        }
+        std::env::remove_var("KUNAI_GREP_CONCURRENCY");
     }
 
     /// 2,000 source files (~4 KB each, needle in 5) plus a target/ tree of

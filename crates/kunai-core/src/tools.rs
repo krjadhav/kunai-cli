@@ -226,6 +226,15 @@ fn grep_concurrency() -> usize {
         .clamp(1, 64)
 }
 
+/// Sliding-window dispatch (default) refills a scan slot as soon as
+/// one file finishes, interleaving the walk, so one large file does
+/// not gate the next batch while the other slots idle.
+/// `KUNAI_GREP_DISPATCH=batch` restores the previous batch-barrier
+/// dispatch (A/B measurement, rollback).
+fn grep_window_dispatch() -> bool {
+    std::env::var("KUNAI_GREP_DISPATCH").map_or(true, |v| v != "batch")
+}
+
 /// Scan one file for `pattern`, collecting at most `limit` hit lines.
 /// Returns the hits and whether further matching lines were left
 /// uncollected. Non-UTF8/unreadable files yield no hits.
@@ -298,14 +307,20 @@ impl Tool for Grep {
         let mut scanned: u64 = 0;
         let mut truncated: Option<String> = None;
         let mut out = Vec::new();
-        // Walk and scan in batches of `concurrency` files: the walk
-        // (and its max_bytes accounting) stays sequential, so the byte
-        // bound is exactly as before, while each batch's reads/scans
-        // overlap on the blocking pool. Batch results are folded back
-        // in walk order, so output order matches a sequential scan.
-        // The one looseness: filling max_results mid-batch may read up
-        // to `concurrency - 1` files past the last needed hit.
+        // Walk and scan with up to `concurrency` files in flight on
+        // the blocking pool. The walk (and its max_bytes accounting)
+        // stays sequential and resumable, so the byte bound is
+        // exactly as before; results are folded back in walk order,
+        // so output order matches a sequential scan. Sliding-window
+        // dispatch (default) refills each slot as its scan completes,
+        // interleaving the walk, so a large file cannot gate the
+        // next batch while other slots idle on size-skewed trees.
+        // Batch dispatch (KUNAI_GREP_DISPATCH=batch) waits for the
+        // whole batch before walking further. Either way, filling
+        // max_results may read up to `concurrency - 1` files past the
+        // last needed hit (output still capped).
         let concurrency = grep_concurrency();
+        let window = grep_window_dispatch();
         let mut stack = vec![base];
         let mut entries: Option<tokio::fs::ReadDir> = None;
         let mut walk_done = false;
@@ -313,98 +328,123 @@ impl Tool for Grep {
             truncated = Some(max_results_marker.clone());
             walk_done = true;
         }
-        while !walk_done {
-            let mut batch: Vec<(std::path::PathBuf, String)> =
-                Vec::with_capacity(concurrency);
-            while batch.len() < concurrency {
-                if entries.is_none() {
-                    match stack.pop() {
-                        Some(dir) => match tokio::fs::read_dir(&dir).await {
-                            Ok(e) => entries = Some(e),
-                            Err(_) => continue,
-                        },
-                        None => {
-                            walk_done = true;
-                            break;
+        let mut set = tokio::task::JoinSet::new();
+        // Completed scans awaiting in-order folding, by walk sequence.
+        let mut pending: std::collections::BTreeMap<usize, (Vec<String>, bool)> =
+            std::collections::BTreeMap::new();
+        let mut next_seq = 0usize;
+        let mut fold_seq = 0usize;
+        let mut stop = false;
+        while !stop {
+            // Fill free slots from the walk. In batch mode, only fill
+            // when nothing is in flight or awaiting folding: that
+            // barrier is exactly what window mode removes.
+            while set.len() < concurrency
+                && !walk_done
+                && (window || (set.is_empty() && pending.is_empty()))
+            {
+                // Walk to the next scannable file, if any remains.
+                let file = loop {
+                    if entries.is_none() {
+                        match stack.pop() {
+                            Some(dir) => match tokio::fs::read_dir(&dir).await {
+                                Ok(e) => entries = Some(e),
+                                Err(_) => continue,
+                            },
+                            None => {
+                                walk_done = true;
+                                break None;
+                            }
                         }
                     }
-                }
-                let Some(e) = entries.as_mut().unwrap().next_entry().await? else {
-                    entries = None;
-                    continue;
-                };
-                let p = e.path();
-                let ft = e.file_type().await?;
-                if ft.is_dir() {
-                    // VCS metadata and build output dwarf the source tree
-                    // and are never what a search is looking for.
-                    if !matches!(
-                        e.file_name().to_str(),
-                        Some(".git" | "target" | "node_modules")
-                    ) {
-                        stack.push(p);
-                    }
-                } else if ft.is_file() {
-                    let len = p.metadata().map(|m| m.len()).unwrap_or(0);
-                    if len >= 1_000_000 {
+                    let Some(e) = entries.as_mut().unwrap().next_entry().await? else {
+                        entries = None;
                         continue;
+                    };
+                    let p = e.path();
+                    let ft = e.file_type().await?;
+                    if ft.is_dir() {
+                        // VCS metadata and build output dwarf the source
+                        // tree and are never what a search is looking for.
+                        if !matches!(
+                            e.file_name().to_str(),
+                            Some(".git" | "target" | "node_modules")
+                        ) {
+                            stack.push(p);
+                        }
+                    } else if ft.is_file() {
+                        let len = p.metadata().map(|m| m.len()).unwrap_or(0);
+                        if len >= 1_000_000 {
+                            continue;
+                        }
+                        // Checked before dispatch, so scanned can
+                        // overshoot the cap by at most one file
+                        // (< 1 MB), as before.
+                        if scanned >= max_bytes {
+                            truncated = Some(format!(
+                                "[truncated: stopped after scanning {scanned} bytes (max_bytes={max_bytes}); results may be incomplete — narrow `path` or raise `max_bytes`]"
+                            ));
+                            walk_done = true;
+                            break None;
+                        }
+                        scanned += len;
+                        let rel = p
+                            .strip_prefix(ctx.ws.root())
+                            .unwrap_or(&p)
+                            .display()
+                            .to_string();
+                        break Some((p, rel));
                     }
-                    // Checked before dispatch, so scanned can overshoot
-                    // the cap by at most one file (< 1 MB), as before.
-                    if scanned >= max_bytes {
-                        truncated = Some(format!(
-                            "[truncated: stopped after scanning {scanned} bytes (max_bytes={max_bytes}); results may be incomplete — narrow `path` or raise `max_bytes`]"
-                        ));
-                        walk_done = true;
-                        break;
-                    }
-                    scanned += len;
-                    let rel = p
-                        .strip_prefix(ctx.ws.root())
-                        .unwrap_or(&p)
-                        .display()
-                        .to_string();
-                    batch.push((p, rel));
-                }
+                };
+                let Some((p, rel)) = file else { break };
+                let seq = next_seq;
+                next_seq += 1;
+                let pattern = pattern.clone();
+                set.spawn_blocking(move || (seq, grep_scan_file(p, rel, pattern, max)));
             }
-            if batch.is_empty() {
+            if set.is_empty() {
                 break;
             }
-            let n = batch.len();
-            let mut set = tokio::task::JoinSet::new();
-            for (idx, (p, rel)) in batch.into_iter().enumerate() {
-                let pattern = pattern.clone();
-                set.spawn_blocking(move || (idx, grep_scan_file(p, rel, pattern, max)));
-            }
-            let mut results: Vec<Option<(Vec<String>, bool)>> =
-                (0..n).map(|_| None).collect();
-            while let Some(joined) = set.join_next().await {
-                let (idx, r) = joined?;
-                results[idx] = Some(r);
-            }
-            let results: Vec<(Vec<String>, bool)> =
-                results.into_iter().map(Option::unwrap).collect();
-            for (i, (file_hits, more_in_file)) in results.iter().enumerate() {
+            let (seq, result) = set.join_next().await.unwrap()?;
+            pending.insert(seq, result);
+            // Fold every contiguous result now available, in walk order.
+            while let Some((file_hits, more_in_file)) = pending.remove(&fold_seq) {
+                fold_seq += 1;
                 let take = file_hits.len().min(max - hits);
                 out.extend(file_hits[..take].iter().cloned());
                 hits += take;
                 if hits >= max {
-                    // Say so only if more matches are known or possible:
-                    // uncollected/discarded hits in this file, hits left
-                    // in this batch, or an unfinished walk. A quota
-                    // filled exactly as the tree ends is a complete
-                    // result, not a truncation.
-                    let more_known = *more_in_file
+                    // Say so only if more matches are known or
+                    // possible: uncollected/discarded hits in this
+                    // file, hits already folded-pending, scans still
+                    // in flight, or an unfinished walk. A quota filled
+                    // exactly as the tree ends is a complete result,
+                    // not a truncation.
+                    let mut more_known = more_in_file
                         || take < file_hits.len()
-                        || results[i + 1..].iter().any(|(h, _)| !h.is_empty());
-                    if truncated.is_none() && (more_known || !walk_done) {
+                        || pending.values().any(|(h, _)| !h.is_empty());
+                    if !more_known && walk_done && truncated.is_none() {
+                        // Tree exhausted but scans still in flight:
+                        // drain the bounded window so a quota filled
+                        // exactly at the end is not misreported as
+                        // truncated (batch dispatch knew this for free).
+                        while let Some(joined) = set.join_next().await {
+                            let (seq, result) = joined?;
+                            more_known |= !result.0.is_empty();
+                            pending.insert(seq, result);
+                        }
+                    }
+                    if truncated.is_none() && (more_known || !set.is_empty() || !walk_done) {
                         truncated = Some(max_results_marker.clone());
                     }
-                    walk_done = true;
+                    stop = true;
                     break;
                 }
             }
         }
+        // Dropping `set` abandons in-flight scans past max_results;
+        // blocking-pool reads already running finish detached, bounded
+        // by the concurrency window as before.
         // A truncated scan must never read as a complete one: partial
         // hits and "no matches" both carry the truncation marker.
         match (out.is_empty(), truncated) {
@@ -713,6 +753,95 @@ mod tests {
             }
         }
         std::env::remove_var("KUNAI_GREP_CONCURRENCY");
+    }
+
+    #[tokio::test]
+    async fn grep_batch_and_window_dispatch_agree_on_skewed_tree() {
+        let tmp = tempfile::tempdir().unwrap();
+        // One large file per dir among small ones: the shape where
+        // batch dispatch head-of-line blocks. Both dispatch modes
+        // must return byte-identical output, capped or not.
+        for d in 0..6 {
+            let dir = tmp.path().join(format!("src{d}"));
+            std::fs::create_dir_all(&dir).unwrap();
+            let pad = "x".repeat(200_000);
+            std::fs::write(dir.join("big.rs"), format!("{pad}\nneedle big{d}\n")).unwrap();
+            for f in 0..15 {
+                std::fs::write(dir.join(format!("f{f}.rs")), format!("needle {d}-{f}\n")).unwrap();
+            }
+        }
+        let ws = Workspace::new(tmp.path()).unwrap();
+        for args in [
+            json!({"pattern": "needle", "max_results": 200}),
+            json!({"pattern": "needle", "max_results": 20}),
+            json!({"pattern": "needle", "max_bytes": 300_000u64}),
+            json!({"pattern": "absent_xyz"}),
+        ] {
+            std::env::set_var("KUNAI_GREP_DISPATCH", "batch");
+            let batch = dispatch(&ctx(&ws), "grep", &args).await.unwrap();
+            std::env::set_var("KUNAI_GREP_DISPATCH", "window");
+            let window = dispatch(&ctx(&ws), "grep", &args).await.unwrap();
+            assert_eq!(batch, window, "args={args}");
+        }
+        std::env::remove_var("KUNAI_GREP_DISPATCH");
+    }
+
+    /// Size-skewed corpus: 48 dirs x (1 x ~900 KB + 15 x ~100 B) =
+    /// 768 files, ~43 MB, absent needle. Each dir is exactly one
+    /// concurrency-16 batch, so batch dispatch gates every batch on
+    /// its one large file while 15 slots idle; sliding-window
+    /// dispatch should refill slots from the next dir instead.
+    /// Interleaves KUNAI_GREP_DISPATCH=batch and =window, alternating
+    /// order per trial. Run alone (env var is process-wide):
+    /// cargo test --release -p kunai-core grep_skew_bench -- --ignored --nocapture --test-threads=1
+    #[tokio::test]
+    #[ignore]
+    async fn grep_skew_bench() {
+        let big = "fn example() { let x = compute_something(42); }\n".repeat(19_000);
+        let small = "fn tiny() {}\n".repeat(7);
+        let tmp = tempfile::tempdir().unwrap();
+        for d in 0..48 {
+            let dir = tmp.path().join(format!("src{d}"));
+            std::fs::create_dir_all(&dir).unwrap();
+            std::fs::write(dir.join("big.rs"), &big).unwrap();
+            for f in 0..15 {
+                std::fs::write(dir.join(format!("f{f}.rs")), &small).unwrap();
+            }
+        }
+        let ws = Workspace::new(tmp.path()).unwrap();
+        // Warm page cache / blocking pool before timing.
+        let out = dispatch(
+            &ctx(&ws),
+            "grep",
+            &json!({"pattern": "needle_absent_xyz", "max_bytes": 64_000_000u64}),
+        )
+        .await
+        .unwrap();
+        assert_eq!(out, "no matches");
+        for trial in 0..7 {
+            let order: [&str; 2] = if trial % 2 == 0 {
+                ["batch", "window"]
+            } else {
+                ["window", "batch"]
+            };
+            for mode in order {
+                std::env::set_var("KUNAI_GREP_DISPATCH", mode);
+                let t0 = std::time::Instant::now();
+                let out = dispatch(
+                    &ctx(&ws),
+                    "grep",
+                    &json!({"pattern": "needle_absent_xyz", "max_bytes": 64_000_000u64}),
+                )
+                .await
+                .unwrap();
+                assert_eq!(out, "no matches");
+                println!(
+                    "trial {trial} skew dispatch={mode}: {:.1}ms",
+                    t0.elapsed().as_secs_f64() * 1e3
+                );
+            }
+        }
+        std::env::remove_var("KUNAI_GREP_DISPATCH");
     }
 
     /// 2,000 source files (~4 KB each, needle in 5) plus a target/ tree of

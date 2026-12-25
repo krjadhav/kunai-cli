@@ -77,12 +77,19 @@ G9. **Circuit breakers.** A resource that fails consecutively beyond its
 ## Verification layers
 
 - **Formal proofs (Lean 4).** The production kernel is mechanically
-  translated with Charon → Aeneas (`scripts/verify-kernel.sh`) and proved in
-  `verif/KunaiPolicy/Proofs.lean`. The proofs are about the extracted
-  production functions — there is no separate reference model. Currently
-  proved: the unified-budget monotonicity and exact-charge invariants
-  (G1 at the `Budget.charge` level). `lake build` in `verif/` type-checks the
-  extracted code and all proofs; CI enforces it. There are no `sorry`s.
+  translated with Charon → Aeneas (`scripts/verify-kernel.sh`) and proved
+  in `verif/KunaiPolicy/`. The proofs are about the extracted production
+  functions — there is no separate reference model. Currently proved:
+  - the unified-budget monotonicity and exact-charge invariants (G1 at
+    the `Budget.charge` level), in `Proofs.lean`;
+  - the structural characterisation of the terminal-status predicate
+    (`AgentStatus.is_terminal` is total, recognises exactly the three
+    terminal tags, and lifts from status to kernel), in `Invariants.lean`.
+    These are the per-step lemmas every `handle`-level terminal-closure
+    argument reduces to.
+
+  `lake build` in `verif/` type-checks the extracted code and all proofs;
+  CI enforces it. There are no `sorry`s.
 
 - **Property-based trace tests.** `crates/kunai-policy/tests/trace.rs`
   generates seeded pseudo-random event traces (fixed seed, reproducible) and
@@ -123,8 +130,9 @@ G9. **Circuit breakers.** A resource that fails consecutively beyond its
 ## Limitations
 
 - Kernel-level invariants G2–G9 are property-tested, not yet proved; the
-  formal campaign currently covers the budget primitive. `verif/` is built
-  so the remaining handler specs can be added without restructuring.
+  formal campaign currently covers the budget primitive and the terminal
+  predicate's structural lemmas. `verif/` is built so the remaining
+  handler specs can be added without restructuring.
 - Approvals guarantee *binding and single-use*, not judgement: an approver
   can always grant an action.
 - Permissions catch mistakes, not malice: an agent with bash enabled runs

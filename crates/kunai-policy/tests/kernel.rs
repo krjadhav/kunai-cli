@@ -380,3 +380,107 @@ fn provider_failure_fails_the_run() {
     assert_eq!(r.status, AgentStatus::Failed);
     assert_eq!(k.stop_reason(), StopReason::Failed);
 }
+
+#[test]
+fn capability_grant_denies_tools_outside_the_grant() {
+    let mut cfg = config();
+    let mut g = CapGrant::empty();
+    g.push(ToolCap::new("read_file"));
+    g.push(ToolCap::new("finish"));
+    cfg.caps = Some(g);
+    let mut k = Kernel::new(cfg);
+    k.handle(KernelEvent::Start);
+
+    // A granted tool admits normally (verdict is Approved, effect emitted).
+    let r_in = k.handle(propose(1, "read_file", "{\"path\":\"a\"}"));
+    match r_in.verdict.unwrap() {
+        Verdict::Approved { id } => assert_eq!(id, 1),
+        v => panic!("expected Approved for granted tool, got {:?}", v),
+    }
+    assert_eq!(r_in.effects.len(), 1);
+
+    // An ungranted tool is denied by the capability gate, with no effect.
+    let r_out = k.handle(propose(2, "write_file", "{\"path\":\"b\"}"));
+    match r_out.verdict.unwrap() {
+        Verdict::Denied { id, reason } => {
+            assert_eq!(id, 2);
+            assert_eq!(reason, DenyReason::CapabilityNotGranted);
+        }
+        v => panic!("expected Denied for ungranted tool, got {:?}", v),
+    }
+    assert!(r_out.effects.is_empty(),
+            "ungranted tool must emit no effect");
+}
+
+#[test]
+fn capability_quota_exhausts_distinctly_from_budget() {
+    let mut cfg = config();
+    let mut g = CapGrant::empty();
+    g.push(ToolCap::with_max_calls("read_file", 2));
+    g.push(ToolCap::new("finish"));
+    cfg.caps = Some(g);
+    let mut k = Kernel::new(cfg);
+    k.handle(KernelEvent::Start);
+
+    // Admit twice: both succeed under the quota.
+    for i in 1..=2 {
+        let r = k.handle(propose(i, "read_file", &format!("{{\"n\":{i}}}")));
+        match r.verdict.unwrap() {
+            Verdict::Approved { id } => assert_eq!(id, i),
+            v => panic!("admission {i} should be Approved, got {:?}", v),
+        }
+        k.handle(ok(i));
+    }
+
+    // Third call bumps into the per-tool quota, not the global budget.
+    let r = k.handle(propose(3, "read_file", "{\"n\":3}"));
+    match r.verdict.unwrap() {
+        Verdict::Denied { id, reason } => {
+            assert_eq!(id, 3);
+            assert_eq!(reason, DenyReason::CapabilityQuotaExhausted);
+        }
+        v => panic!("over-quota admission should be Denied, got {:?}", v),
+    }
+}
+
+#[test]
+fn capability_grant_absent_preserves_legacy_behaviour() {
+    // caps = None must leave the permission gate unchanged: the default
+    // builtin permission set admits read_file and denies bash-when-off.
+    let cfg = config();
+    assert!(cfg.caps.is_none());
+    let mut k = Kernel::new(cfg);
+    k.handle(KernelEvent::Start);
+
+    let r = k.handle(propose(1, "read_file", "{}"));
+    assert!(matches!(r.verdict, Some(Verdict::Approved { .. })));
+
+    let r = k.handle(propose(2, "bash", "{\"command\":\"ls\"}"));
+    assert!(matches!(
+        r.verdict,
+        Some(Verdict::Denied { reason: DenyReason::Permission, .. })
+    ));
+}
+
+#[test]
+fn capability_grant_quota_is_rebuilt_by_replay() {
+    // Replay must count admitted tool calls so the cap ledger is
+    // reconstructed on crash recovery.
+    let mut cfg = config();
+    let mut g = CapGrant::empty();
+    g.push(ToolCap::with_max_calls("read_file", 2));
+    g.push(ToolCap::new("finish"));
+    cfg.caps = Some(g);
+
+    let events = vec![
+        KernelEvent::Start,
+        propose(1, "read_file", "{\"n\":1}"),
+        ok(1),
+        propose(2, "read_file", "{\"n\":2}"),
+        ok(2),
+        propose(3, "read_file", "{\"n\":3}"),
+    ];
+    let k = replay(cfg, &events);
+    let rec = k.scheduler().actions().iter().find(|a| a.id == 3).unwrap();
+    assert_eq!(rec.status, ActionStatus::Denied);
+}

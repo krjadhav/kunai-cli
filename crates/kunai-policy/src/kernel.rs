@@ -8,6 +8,7 @@
 
 
 use crate::budget::{Budget, BudgetConfig, Resource};
+use crate::cap::{CapDecision, CapGrant};
 use crate::circuit::{CircuitConfig, CircuitSet};
 use crate::detect::{ActionRecord, ActionStatus, Scheduler};
 use crate::failure::{classify_tool_error, FailureClass};
@@ -31,6 +32,12 @@ pub struct PolicyConfig {
     pub budget: BudgetConfig,
     pub circuit: CircuitConfig,
     pub permissions: PermissionSet,
+    /// Pre-boot capability grant. When `Some`, a proposed tool must appear
+    /// in the grant (and have quota remaining, if any) for the kernel to
+    /// consider any other gate. When `None`, capability enforcement is
+    /// bypassed and `permissions` alone governs tool admission; this is the
+    /// legacy behaviour and remains the default via `for_harness`.
+    pub caps: Option<CapGrant>,
     /// Identical (tool, arguments) admissions allowed per run; the next one
     /// is rejected as a loop.
     pub max_repeats: u32,
@@ -53,6 +60,7 @@ impl PolicyConfig {
             },
             circuit: CircuitConfig::default(),
             permissions: PermissionSet::builtin(allow_bash),
+            caps: None,
             max_repeats: 4,
             max_attempts_per_action: 2,
             retry_base_delay_ms: 250,
@@ -139,6 +147,12 @@ pub enum DenyReason {
     Terminal,
     DuplicateId,
     BudgetExhausted,
+    /// The pre-boot capability grant does not include this tool.
+    CapabilityNotGranted,
+    /// The pre-boot capability grant declared a per-tool quota and it is
+    /// exhausted. Separate from `BudgetExhausted` (which is run-global) so
+    /// an auditor can see which bound bit first.
+    CapabilityQuotaExhausted,
 }
 
 /// Whether an approval decision was accepted. `Granted` consumes the pending
@@ -223,6 +237,18 @@ pub struct Kernel {
     model_done: bool,
     now_ms: u64,
     next_nonce: u64,
+    /// Per-tool admitted-call counts, consulted against `config.caps`. One
+    /// entry per distinct tool name; linear-scanned on each proposal (same
+    /// style as `PermissionSet::listed`) to stay inside the extraction
+    /// subset.
+    cap_usage: Vec<CapUsage>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+#[cfg_attr(feature = "journal", derive(serde::Serialize, serde::Deserialize))]
+struct CapUsage {
+    tool: String,
+    admitted: u32,
 }
 
 impl Kernel {
@@ -242,7 +268,35 @@ impl Kernel {
             model_done: false,
             now_ms: 0,
             next_nonce: 0,
+            cap_usage: Vec::new(),
         }
+    }
+
+    fn cap_calls_so_far(&self, tool: &str) -> u32 {
+        let mut i = 0;
+        while i < self.cap_usage.len() {
+            if self.cap_usage[i].tool == tool {
+                return self.cap_usage[i].admitted;
+            }
+            i += 1;
+        }
+        0
+    }
+
+    fn cap_record_admission(&mut self, tool: &str) {
+        let mut i = 0;
+        while i < self.cap_usage.len() {
+            if self.cap_usage[i].tool == tool {
+                self.cap_usage[i].admitted =
+                    self.cap_usage[i].admitted.saturating_add(1);
+                return;
+            }
+            i += 1;
+        }
+        self.cap_usage.push(CapUsage {
+            tool: tool.to_string(),
+            admitted: 1,
+        });
     }
 
     // ----------------------------------------------------------- getters --
@@ -496,6 +550,25 @@ impl Kernel {
             status: ActionStatus::Running, // refined below
             attempts: 0,
         };
+        // Capability gate (pre-boot grant). Runs before the finer permission
+        // gate so a tool outside the grant is refused with a distinct reason
+        // an auditor can recognise.
+        if let Some(caps) = &self.config.caps {
+            let decision = caps.decide(kind, &tool, self.cap_calls_so_far(&tool));
+            let cap_reason = match decision {
+                CapDecision::Granted => None,
+                CapDecision::NotGranted => Some(DenyReason::CapabilityNotGranted),
+                CapDecision::QuotaExhausted => Some(DenyReason::CapabilityQuotaExhausted),
+            };
+            if let Some(reason) = cap_reason {
+                let mut rec = record.clone();
+                rec.status = ActionStatus::Denied;
+                let _ = self.scheduler.insert(rec);
+                resp.verdict = Some(Verdict::Denied { id, reason });
+                resp.open_actions = self.scheduler.open_count();
+                return resp;
+            }
+        }
         // Permission gate.
         match self.config.permissions.decide(kind, &tool) {
             PermDecision::Deny => {
@@ -532,6 +605,14 @@ impl Kernel {
         }
         let _ = self.scheduler.insert(record.clone());
         let (verdict, effects) = self.admit(&record);
+        // Caps count admitted tool calls. Approved, Retry, and RejectedLoop
+        // all pass through `admit`; only an Approved tool execution emits an
+        // Effect carrying the fingerprint, and that is what we count. The
+        // Retry path re-emits the same fingerprint but is still a new call
+        // from the capability-ledger's point of view.
+        if kind == ActionKind::Tool && !effects.is_empty() {
+            self.cap_record_admission(&tool);
+        }
         resp.verdict = Some(verdict);
         resp.effects = effects;
         resp.open_actions = self.scheduler.open_count();

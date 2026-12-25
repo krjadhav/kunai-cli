@@ -74,6 +74,19 @@ G9. **Circuit breakers.** A resource that fails consecutively beyond its
     threshold rejects all requests (no effects) until a cooldown elapses;
     a half-open window admits exactly one probe. Unit- and property-tested.
 
+G10. **Pre-boot capability grant.** When a run specifies a `CapGrant`, a
+    tool proposal outside the grant is denied with
+    `CapabilityNotGranted` and no effect, regardless of what the
+    permission allow-list says. Per-tool quotas (`ToolCap.max_calls`) cap
+    the number of admissions for that tool before the global budget
+    kicks in; exhausting a quota denies with `CapabilityQuotaExhausted`.
+    Provider requests bypass the grant (they are harness-level) and
+    remain governed by budget and circuit. Unit- and property-tested at
+    `crates/kunai-policy/tests/kernel.rs::capability_*`; the pre-boot
+    story is that the grant is fixed at `Kernel::new` and never grows
+    during a run, so an auditor can enumerate the whole team's
+    capabilities before any event is handled.
+
 ## Verification layers
 
 - **Formal proofs (Lean 4).** The production kernel is mechanically
@@ -129,10 +142,18 @@ G9. **Circuit breakers.** A resource that fails consecutively beyond its
 
 ## Limitations
 
-- Kernel-level invariants G2–G9 are property-tested, not yet proved; the
+- Kernel-level invariants G2–G10 are property-tested, not yet proved; the
   formal campaign currently covers the budget primitive and the terminal
   predicate's structural lemmas. `verif/` is built so the remaining
   handler specs can be added without restructuring.
+- The pre-boot `CapGrant` type is new in v0.7.0 and the committed
+  `verif/KunaiPolicy/*` extraction still reflects the pre-cap config
+  shape; re-running `scripts/verify-kernel.sh` regenerates the extracted
+  surface once Charon + Aeneas binaries are on `PATH`. The Rust-level
+  cap invariants (ungranted tools emit no effect, quota exhaustion
+  denies distinctly from budget) are covered by the new tests in
+  `tests/kernel.rs` and by the trace test's "effects-only-on-admission"
+  invariant, which stays green with caps enabled.
 - Approvals guarantee *binding and single-use*, not judgement: an approver
   can always grant an action.
 - Permissions catch mistakes, not malice: an agent with bash enabled runs

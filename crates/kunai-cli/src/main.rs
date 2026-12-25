@@ -22,6 +22,7 @@ use clap::{Parser, ValueEnum};
 use kunai_core::agent::{Agent, Event, SYSTEM_PROMPT};
 use kunai_core::provider::{AnthropicProvider, Message, OpenAiProvider, Provider, StubProvider, StubTurn};
 use kunai_core::session::Session;
+use kunai_policy::{CapGrant, PolicyConfig, ToolCap};
 
 #[derive(Parser)]
 #[command(name = "kunai", version, about = "Headless coding harness engine")]
@@ -62,6 +63,21 @@ struct Args {
     /// Enable the bash tool (off by default).
     #[arg(long)]
     allow_bash: bool,
+
+    /// Pre-boot capability grant: a tool name that this run is allowed to
+    /// call. Pass `--cap-tool` once per tool. When any `--cap-tool` is set
+    /// the kernel enforces a capability grant over tool proposals; tools
+    /// outside the grant are denied with `CapabilityNotGranted` even if
+    /// the permission allow-list would accept them. Unset (default) keeps
+    /// legacy behaviour. Pair with `--cap-max-calls NAME=N` to cap how
+    /// many times a granted tool can be admitted in the run.
+    #[arg(long = "cap-tool", value_name = "TOOL", num_args = 0..)]
+    cap_tool: Vec<String>,
+
+    /// Per-tool call quota, `TOOL=N`. Only honoured when the matching tool
+    /// also appears in `--cap-tool`.
+    #[arg(long = "cap-max-calls", value_name = "TOOL=N", num_args = 0..)]
+    cap_max_calls: Vec<String>,
 
     /// Run a built-in scripted demo with the stub provider (no network).
     #[arg(long)]
@@ -228,6 +244,41 @@ fn stdin_is_tty() -> bool {
     std::io::stdin().is_terminal()
 }
 
+/// Build an optional capability grant from the `--cap-tool` and
+/// `--cap-max-calls` flags. Returns `None` when `--cap-tool` is unset so
+/// legacy behaviour is preserved.
+fn build_cap_grant(cap_tool: &[String], cap_max_calls: &[String]) -> Result<Option<CapGrant>> {
+    if cap_tool.is_empty() {
+        return Ok(None);
+    }
+    let mut g = CapGrant::empty();
+    for name in cap_tool {
+        let name = name.trim();
+        if name.is_empty() {
+            continue;
+        }
+        // Honour a matching quota if one was passed; otherwise no quota.
+        let mut max: Option<u32> = None;
+        for raw in cap_max_calls {
+            let (k, v) = raw
+                .split_once('=')
+                .with_context(|| format!("expected TOOL=N, got {raw}"))?;
+            if k.trim() == name {
+                max = Some(
+                    v.trim()
+                        .parse::<u32>()
+                        .with_context(|| format!("invalid quota for {k}: {v}"))?,
+                );
+            }
+        }
+        g.push(match max {
+            Some(n) => ToolCap::with_max_calls(name, n),
+            None => ToolCap::new(name),
+        });
+    }
+    Ok(Some(g))
+}
+
 #[tokio::main(flavor = "current_thread")]
 async fn main() -> Result<()> {
     let args = Args::parse();
@@ -290,22 +341,42 @@ async fn main() -> Result<()> {
         return interactive::run(cfg).await;
     }
 
+    let caps = build_cap_grant(&args.cap_tool, &args.cap_max_calls)?;
+    let mut policy = PolicyConfig::for_harness(args.allow_bash, args.max_turns as u64);
+    policy.caps = caps.clone();
+    let caps_summary = match &policy.caps {
+        None => "off".to_string(),
+        Some(g) => format!(
+            "[{}]",
+            g.tools
+                .iter()
+                .map(|c| match c.max_calls {
+                    Some(n) => format!("{}={}", c.tool, n),
+                    None => c.tool.clone(),
+                })
+                .collect::<Vec<_>>()
+                .join(",")
+        ),
+    };
+
     let (tx, printer) = spawn_printer();
     let agent = Agent {
         max_turns: args.max_turns,
         allow_bash: args.allow_bash,
         events: Some(tx),
+        policy_config: Some(policy),
         ..Agent::new(provider.as_ref(), &args.root).context("agent")?
     };
 
     println!(
-        "kunai {} · root={} provider={}/{} max_turns={} allow_bash={}",
+        "kunai {} · root={} provider={}/{} max_turns={} allow_bash={} caps={}",
         env!("CARGO_PKG_VERSION"),
         std::fs::canonicalize(&args.root)?.display(),
         provider.name(),
         provider.model(),
         args.max_turns,
-        args.allow_bash
+        args.allow_bash,
+        caps_summary
     );
 
     match one_shot_prompt {

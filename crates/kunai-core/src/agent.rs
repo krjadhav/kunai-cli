@@ -500,5 +500,7 @@ fn deny_text(reason: DenyReason) -> &'static str {
         DenyReason::Cancelled => "error: run is cancelled",
         DenyReason::Terminal => "error: run has already ended",
         DenyReason::DuplicateId => "error: duplicate action id",
+        DenyReason::CapabilityNotGranted => "error: tool is not in this run's capability grant",
+        DenyReason::CapabilityQuotaExhausted => "error: capability quota exhausted for this tool",
     }
 }

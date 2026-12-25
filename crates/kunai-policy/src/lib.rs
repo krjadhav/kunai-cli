@@ -18,6 +18,7 @@
 //! limitations.
 
 mod budget;
+mod cap;
 mod circuit;
 mod detect;
 mod failure;
@@ -26,6 +27,7 @@ mod permission;
 mod state;
 
 pub use budget::{Budget, BudgetConfig, Resource};
+pub use cap::{CapDecision, CapGrant, ToolCap};
 pub use circuit::{BreakerState, Circuit, CircuitConfig, CircuitSet};
 pub use detect::{ActionRecord, ActionStatus, Scheduler};
 pub use failure::{classify_tool_error, FailureClass};

@@ -17,17 +17,29 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
-      - uses: leanprover/lean-action@v1
-        with:
-          use-elan: true
-      - run: ./scripts/fetch-aeneas.sh
-        working-directory: .
-      # Fetch prebuilt mathlib oleans (Aeneas depends on mathlib); building
-      # mathlib from source in CI is not practical.
-      - run: lake exe cache get || true
+      # Install elan + the toolchain the verif/ project pins. We do this
+      # explicitly rather than via leanprover/lean-action because the lake
+      # package lives under verif/, and the action's elan step only reads
+      # lean-toolchain from the directory it treats as the project root.
+      - name: Install elan + Lean toolchain
+        run: |
+          curl -sSfL https://raw.githubusercontent.com/leanprover/elan/master/elan-init.sh \
+            | sh -s -- -y --default-toolchain none
+          echo "$HOME/.elan/bin" >> "$GITHUB_PATH"
+      - name: Pin Lean toolchain from verif/lean-toolchain
+        run: |
+          export PATH="$HOME/.elan/bin:$PATH"
+          toolchain=$(cat lean-toolchain)
+          elan toolchain install "$toolchain"
+          elan override set "$toolchain"
         working-directory: verif
+      - name: Fetch pinned Aeneas Lean library
+        run: ./scripts/fetch-aeneas.sh
       # Type-check the Aeneas-extracted kernel model and the proofs.
       # Uses the committed generated files; regenerating them requires the
       # charon/aeneas toolchain (see docs/verification.md).
-      - run: lake build
+      - name: lake build
+        run: |
+          export PATH="$HOME/.elan/bin:$PATH"
+          lake build
         working-directory: verif

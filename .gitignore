@@ -2,6 +2,7 @@
 /.kunai
 bench/.work/
 bench/results/
+bench/agentdojo/results/
 .DS_Store
 .local/README.md
 .local/

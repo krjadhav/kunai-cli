@@ -235,37 +235,381 @@ fn grep_window_dispatch() -> bool {
     std::env::var("KUNAI_GREP_DISPATCH").map_or(true, |v| v != "batch")
 }
 
+/// Streaming grep scan bounds. Per in-flight scan, retained memory is
+/// one read chunk + the retained line prefix + a pattern-length tail +
+/// at most `GREP_SCAN_HIT_BYTES_CAP` of hit strings (plus one hit),
+/// independent of file size and line length. At the default
+/// concurrency of 16 that is ~16 x (32 KiB + 64 KiB) = ~1.5 MiB worst case,
+/// instead of 16 whole files (up to ~16 MB, ~64 MB at max
+/// concurrency) plus unbounded hit strings when `max_results` is
+/// large. VioletOS-shaped: a phone agent's tool memory must be
+/// budgeted and attributable, not proportional to the file it reads.
+const GREP_SCAN_CHUNK_BYTES: usize = 32_768;
+const GREP_HIT_LINE_CHARS: usize = 200;
+const GREP_SCAN_HIT_BYTES_CAP: usize = 64 * 1_024;
+
+/// SWAR newline count: `matches('\n').count()` iterates per match,
+/// which dominated absent-needle scans of line-dense files.
+fn count_newlines(bytes: &[u8]) -> usize {
+    fn word_count(word: u64) -> u32 {
+        let x = word ^ 0x0a0a_0a0a_0a0a_0a0a;
+        let found = x.wrapping_sub(0x0101_0101_0101_0101) & !x & 0x8080_8080_8080_8080;
+        found.count_ones()
+    }
+    let mut count = 0usize;
+    let mut chunks = bytes.chunks_exact(32);
+    for chunk in &mut chunks {
+        count += (word_count(u64::from_le_bytes(chunk[0..8].try_into().unwrap()))
+            + word_count(u64::from_le_bytes(chunk[8..16].try_into().unwrap()))
+            + word_count(u64::from_le_bytes(chunk[16..24].try_into().unwrap()))
+            + word_count(u64::from_le_bytes(chunk[24..32].try_into().unwrap())))
+            as usize;
+    }
+    let rest = chunks.remainder();
+    let mut rest_chunks = rest.chunks_exact(8);
+    for chunk in &mut rest_chunks {
+        count += word_count(u64::from_le_bytes(chunk.try_into().unwrap())) as usize;
+    }
+    count
+        + rest_chunks
+            .remainder()
+            .iter()
+            .filter(|&&b| b == b'\n')
+            .count()
+}
+
+/// Incremental line scanner with `str::lines()` semantics: lines split
+/// on `\n` or `\r\n`, a lone `\r` is line content, a trailing newline
+/// does not create an extra empty line. Only the first
+/// `GREP_HIT_LINE_CHARS` chars of the current line are retained (that
+/// is all a hit ever prints); match detection keeps a rolling tail of
+/// `pattern.len() - 1` bytes so matches spanning chunk boundaries —
+/// including inside one huge line — are still found.
+struct GrepScanner {
+    rel: String,
+    pattern: String,
+    limit: usize,
+    hits: Vec<String>,
+    hit_bytes: usize,
+    /// A matching line was left uncollected (limit or hit-byte cap).
+    more: bool,
+    /// The hit-byte cap, specifically, stopped collection.
+    capped: bool,
+    /// No further line work needed; caller only validates UTF-8.
+    saturated: bool,
+    line_no: usize,
+    prefix: String,
+    prefix_chars: usize,
+    matched: bool,
+    line_pending: bool,
+    held_cr: bool,
+    tail: Vec<u8>,
+}
+
+impl GrepScanner {
+    fn new(rel: String, pattern: String, limit: usize) -> Self {
+        let matched = pattern.is_empty();
+        Self {
+            rel,
+            pattern,
+            limit,
+            hits: Vec::new(),
+            hit_bytes: 0,
+            more: false,
+            capped: false,
+            saturated: false,
+            line_no: 1,
+            prefix: String::new(),
+            prefix_chars: 0,
+            matched,
+            line_pending: false,
+            held_cr: false,
+            tail: Vec::new(),
+        }
+    }
+
+    fn append_prefix(&mut self, seg: &str) {
+        if self.prefix_chars >= GREP_HIT_LINE_CHARS {
+            return;
+        }
+        let need = GREP_HIT_LINE_CHARS - self.prefix_chars;
+        if seg.len() <= need && seg.is_ascii() {
+            self.prefix.push_str(seg);
+            self.prefix_chars += seg.len();
+        } else {
+            for ch in seg.chars().take(need) {
+                self.prefix.push(ch);
+                self.prefix_chars += 1;
+            }
+        }
+    }
+
+    fn update_tail(&mut self, seg: &str) {
+        let keep = self.pattern.len().saturating_sub(1);
+        if keep == 0 {
+            return;
+        }
+        let bytes = seg.as_bytes();
+        if bytes.len() >= keep {
+            self.tail.clear();
+            self.tail.extend_from_slice(&bytes[bytes.len() - keep..]);
+        } else {
+            self.tail.extend_from_slice(bytes);
+            if self.tail.len() > keep {
+                let excess = self.tail.len() - keep;
+                self.tail.drain(..excess);
+            }
+        }
+    }
+
+    /// Append one line-content segment (no `\n`; a lone `\r` may be
+    /// passed as its own segment).
+    fn append_segment(&mut self, seg: &str) {
+        if seg.is_empty() || self.saturated {
+            return;
+        }
+        self.line_pending = true;
+        if !self.matched {
+            if seg.contains(&self.pattern) {
+                self.matched = true;
+            } else if !self.tail.is_empty() {
+                // Match spanning the previous segment/chunk boundary:
+                // pattern[..k] ends the tail, pattern[k..] starts seg.
+                let pat = self.pattern.as_bytes();
+                for k in 1..pat.len() {
+                    if self.tail.ends_with(&pat[..k]) && seg.as_bytes().starts_with(&pat[k..]) {
+                        self.matched = true;
+                        break;
+                    }
+                }
+            }
+        }
+        self.append_prefix(seg);
+        self.update_tail(seg);
+    }
+
+    fn finalize_line(&mut self) {
+        if self.matched && !self.saturated {
+            if self.hits.len() >= self.limit {
+                self.more = true;
+                self.saturated = true;
+            } else {
+                let hit = format!("{}:{}: {}", self.rel, self.line_no, self.prefix);
+                if !self.hits.is_empty() && self.hit_bytes + hit.len() > GREP_SCAN_HIT_BYTES_CAP {
+                    self.more = true;
+                    self.capped = true;
+                    self.saturated = true;
+                } else {
+                    self.hit_bytes += hit.len();
+                    self.hits.push(hit);
+                }
+            }
+        }
+        self.prefix.clear();
+        self.prefix_chars = 0;
+        self.tail.clear();
+        self.matched = self.pattern.is_empty();
+        self.line_pending = false;
+        self.line_no += 1;
+    }
+
+    /// Fast path for a chunk containing no match: one substring scan
+    /// per chunk (as the whole-file scan did per file) instead of one
+    /// per line. Returns false when the chunk needs the slow path.
+    fn feed_absent(&mut self, text: &str) -> bool {
+        if self.pattern.is_empty() || self.held_cr || text.contains(&self.pattern) {
+            return false;
+        }
+        // A match could still span tail -> chunk boundary.
+        if !self.tail.is_empty() {
+            let pat = self.pattern.as_bytes();
+            for k in 1..pat.len() {
+                if self.tail.ends_with(&pat[..k]) && text.as_bytes().starts_with(&pat[k..]) {
+                    return false;
+                }
+            }
+        }
+        // A trailing `\r` is held until the next chunk decides
+        // whether it was half of `\r\n` or lone line content.
+        let (body, hold_cr) = match text.strip_suffix('\r') {
+            Some(stripped) => (stripped, true),
+            None => (text, false),
+        };
+        let newlines = count_newlines(body.as_bytes());
+        if newlines == 0 {
+            if !body.is_empty() {
+                self.line_pending = true;
+                self.append_prefix(body);
+                self.update_tail(body);
+            }
+        } else {
+            // Complete the current line with the segment before the
+            // first newline; intermediate lines cannot match (the
+            // pattern is absent from the whole chunk).
+            let first_end = body.find('\n').unwrap();
+            let first = &body[..first_end];
+            let first = first.strip_suffix('\r').unwrap_or(first);
+            if !first.is_empty() {
+                self.line_pending = true;
+                self.append_prefix(first);
+            }
+            self.finalize_line();
+            self.line_no += newlines - 1;
+            // New current line: segment after the last newline.
+            let suffix = &body[body.rfind('\n').unwrap() + 1..];
+            if !suffix.is_empty() {
+                self.line_pending = true;
+                self.append_prefix(suffix);
+                self.update_tail(suffix);
+            }
+        }
+        if hold_cr {
+            self.held_cr = true;
+            self.line_pending = true;
+        }
+        true
+    }
+
+    fn feed(&mut self, text: &str) {
+        if self.saturated || text.is_empty() {
+            return;
+        }
+        if self.feed_absent(text) {
+            return;
+        }
+        let bytes = text.as_bytes();
+        let mut start = 0usize;
+        let mut i = 0usize;
+        while i < bytes.len() {
+            match bytes[i] {
+                b'\n' | b'\r' => {
+                    if start < i {
+                        if self.held_cr {
+                            self.held_cr = false;
+                            self.append_segment("\r");
+                        }
+                        self.append_segment(&text[start..i]);
+                    }
+                    if bytes[i] == b'\r' {
+                        if self.held_cr {
+                            self.append_segment("\r");
+                        }
+                        self.held_cr = true;
+                        self.line_pending = true;
+                    } else {
+                        // `\r\n`: the held `\r` is terminator, not content.
+                        self.held_cr = false;
+                        self.finalize_line();
+                        if self.saturated {
+                            return;
+                        }
+                    }
+                    i += 1;
+                    start = i;
+                }
+                _ => i += 1,
+            }
+        }
+        if start < bytes.len() {
+            if self.held_cr {
+                self.held_cr = false;
+                self.append_segment("\r");
+            }
+            self.append_segment(&text[start..]);
+        }
+    }
+
+    fn finish(mut self) -> (Vec<String>, bool, bool) {
+        if self.held_cr {
+            self.held_cr = false;
+            self.append_segment("\r");
+        }
+        if self.line_pending {
+            self.finalize_line();
+        }
+        (self.hits, self.more, self.capped)
+    }
+}
+
+/// Stream-scan a reader in `chunk_bytes` reads with a reused buffer.
+/// Semantics match the previous whole-file `read_to_string` scan
+/// exactly, including the awkward parts: invalid UTF-8 anywhere in
+/// the file (even after collected hits, even after the limit was
+/// reached) discards all hits, as does a read error. That is why the
+/// scan keeps validating UTF-8 to EOF after saturating instead of
+/// returning early — bounded memory, unchanged behaviour.
+/// Returns (hits, more_uncollected, hit_byte_cap_hit).
+fn grep_scan_reader<R: std::io::Read>(
+    mut reader: R,
+    rel: String,
+    pattern: String,
+    limit: usize,
+    chunk_bytes: usize,
+) -> (Vec<String>, bool, bool) {
+    let mut scanner = GrepScanner::new(rel, pattern, limit);
+    let mut buf = vec![0u8; chunk_bytes.max(1)];
+    // Bytes of an incomplete UTF-8 sequence at a chunk boundary.
+    let mut pending: Vec<u8> = Vec::new();
+    loop {
+        let n = match reader.read(&mut buf) {
+            Ok(0) => break,
+            Ok(n) => n,
+            Err(_) => return (Vec::new(), false, false),
+        };
+        if pending.is_empty() {
+            match std::str::from_utf8(&buf[..n]) {
+                Ok(text) => scanner.feed(text),
+                Err(e) if e.error_len().is_some() => return (Vec::new(), false, false),
+                Err(e) => {
+                    let valid = e.valid_up_to();
+                    // SAFETY of unwrap: valid_up_to is a char boundary
+                    // prefix the validator already accepted.
+                    scanner.feed(std::str::from_utf8(&buf[..valid]).unwrap());
+                    pending.extend_from_slice(&buf[valid..n]);
+                }
+            }
+        } else {
+            pending.extend_from_slice(&buf[..n]);
+            match std::str::from_utf8(&pending) {
+                Ok(text) => {
+                    // Feed a copy-free view, then clear for reuse. The
+                    // borrow ends before clear because feed copies
+                    // only bounded prefix/tail state.
+                    let text = text.to_owned();
+                    pending.clear();
+                    scanner.feed(&text);
+                }
+                Err(e) if e.error_len().is_some() => return (Vec::new(), false, false),
+                Err(e) => {
+                    let valid = e.valid_up_to();
+                    let text = std::str::from_utf8(&pending[..valid]).unwrap().to_owned();
+                    pending.drain(..valid);
+                    scanner.feed(&text);
+                }
+            }
+        }
+    }
+    if !pending.is_empty() {
+        return (Vec::new(), false, false); // truncated UTF-8 at EOF
+    }
+    scanner.finish()
+}
+
 /// Scan one file for `pattern`, collecting at most `limit` hit lines.
-/// Returns the hits and whether further matching lines were left
-/// uncollected. Non-UTF8/unreadable files yield no hits.
+/// Returns the hits, whether further matching lines were left
+/// uncollected, and whether the per-file hit-byte cap stopped
+/// collection. Non-UTF8/unreadable files yield no hits. Memory per
+/// scan is bounded (see `GREP_SCAN_CHUNK_BYTES`), not file-sized.
 fn grep_scan_file(
     path: std::path::PathBuf,
     rel: String,
     pattern: String,
     limit: usize,
-) -> (Vec<String>, bool) {
-    let Ok(text) = std::fs::read_to_string(&path) else {
-        return (Vec::new(), false); // binary or non-UTF8
+) -> (Vec<String>, bool, bool) {
+    let Ok(file) = std::fs::File::open(&path) else {
+        return (Vec::new(), false, false); // unreadable
     };
-    // Most files don't match: one substring scan beats splitting every
-    // file into lines to check each one.
-    if !text.contains(&pattern) {
-        return (Vec::new(), false);
-    }
-    let mut hits = Vec::new();
-    for (i, line) in text.lines().enumerate() {
-        if line.contains(&pattern) {
-            if hits.len() >= limit {
-                return (hits, true);
-            }
-            hits.push(format!(
-                "{rel}:{}: {}",
-                i + 1,
-                line.chars().take(200).collect::<String>()
-            ));
-        }
-    }
-    (hits, false)
+    grep_scan_reader(file, rel, pattern, limit, GREP_SCAN_CHUNK_BYTES)
 }
 
 struct Grep;
@@ -275,7 +619,7 @@ impl Tool for Grep {
         "grep"
     }
     fn description(&self) -> &'static str {
-        "Search files under the workspace for a literal string. Returns matching lines with path:line. Skips .git/target/node_modules subdirectories (pass an explicit path to search them) and stops after scanning max_bytes total (default 16 MB), reporting truncation when it does."
+        "Search files under the workspace for a literal string. Returns matching lines with path:line. Skips .git/target/node_modules subdirectories (pass an explicit path to search them), streams each file with bounded memory, and stops after scanning max_bytes total (default 16 MB), reporting truncation when it does."
     }
     fn schema(&self) -> Value {
         json!({
@@ -330,7 +674,7 @@ impl Tool for Grep {
         }
         let mut set = tokio::task::JoinSet::new();
         // Completed scans awaiting in-order folding, by walk sequence.
-        let mut pending: std::collections::BTreeMap<usize, (Vec<String>, bool)> =
+        let mut pending: std::collections::BTreeMap<usize, (Vec<String>, bool, bool)> =
             std::collections::BTreeMap::new();
         let mut next_seq = 0usize;
         let mut fold_seq = 0usize;
@@ -408,7 +752,13 @@ impl Tool for Grep {
             let (seq, result) = set.join_next().await.unwrap()?;
             pending.insert(seq, result);
             // Fold every contiguous result now available, in walk order.
-            while let Some((file_hits, more_in_file)) = pending.remove(&fold_seq) {
+            while let Some((file_hits, more_in_file, hit_capped)) = pending.remove(&fold_seq) {
+                if hit_capped && truncated.is_none() {
+                    truncated = Some(format!(
+                        "[truncated: per-file grep hit cap ({} bytes) reached; results may be incomplete — narrow `path`]",
+                        GREP_SCAN_HIT_BYTES_CAP
+                    ));
+                }
                 fold_seq += 1;
                 let take = file_hits.len().min(max - hits);
                 out.extend(file_hits[..take].iter().cloned());
@@ -422,7 +772,7 @@ impl Tool for Grep {
                     // not a truncation.
                     let mut more_known = more_in_file
                         || take < file_hits.len()
-                        || pending.values().any(|(h, _)| !h.is_empty());
+                        || pending.values().any(|(h, _, _)| !h.is_empty());
                     if !more_known && walk_done && truncated.is_none() {
                         // Tree exhausted but scans still in flight:
                         // drain the bounded window so a quota filled
@@ -842,6 +1192,205 @@ mod tests {
             }
         }
         std::env::remove_var("KUNAI_GREP_DISPATCH");
+    }
+
+    /// The pre-streaming whole-file scan, kept as the equivalence
+    /// oracle (minus the new hit-byte cap, which oracle cases stay
+    /// under by using small limits).
+    fn grep_scan_oracle(
+        bytes: &[u8],
+        rel: &str,
+        pattern: &str,
+        limit: usize,
+    ) -> (Vec<String>, bool) {
+        let Ok(text) = std::str::from_utf8(bytes) else {
+            return (Vec::new(), false);
+        };
+        if !text.contains(pattern) {
+            return (Vec::new(), false);
+        }
+        let mut hits = Vec::new();
+        for (i, line) in text.lines().enumerate() {
+            if line.contains(pattern) {
+                if hits.len() >= limit {
+                    return (hits, true);
+                }
+                hits.push(format!(
+                    "{rel}:{}: {}",
+                    i + 1,
+                    line.chars().take(200).collect::<String>()
+                ));
+            }
+        }
+        (hits, false)
+    }
+
+    #[test]
+    fn grep_streaming_scan_matches_whole_file_oracle() {
+        let huge_line = format!("{} needle tail\nsecond needle\n", "x".repeat(5_000));
+        let long_unicode = format!("{} needle\n", "é".repeat(300));
+        let contents: Vec<&[u8]> = vec![
+            b"",
+            b"\n",
+            b"needle",
+            b"needle\n",
+            b"a needle b\nno match\nneedle again\n",
+            b"needle\r\nplain\r\nneedle\r\n",
+            b"lone\rneedle\rmore\n",
+            b"trailing cr needle\r",
+            b"\r\n\r\nneedle\n\n",
+            b"needle\xff invalid after hit\n",
+            b"valid needle\n\xc3\x28 invalid\n",
+            "café needle ☃\nplain\n".as_bytes(),
+            huge_line.as_bytes(),
+            long_unicode.as_bytes(),
+            b"aaaa needle aaaa\n",
+            b"no trailing newline needle",
+        ];
+        for bytes in contents {
+            for pattern in ["needle", "", "\r", "a\rb", "needle\nx", "é", "absent"] {
+                for limit in [0usize, 1, 2, 50] {
+                    let expected = grep_scan_oracle(bytes, "f.rs", pattern, limit);
+                    for chunk in [1usize, 2, 3, 7, 64, GREP_SCAN_CHUNK_BYTES] {
+                        let (hits, more, capped) = grep_scan_reader(
+                            std::io::Cursor::new(bytes.to_vec()),
+                            "f.rs".into(),
+                            pattern.into(),
+                            limit,
+                            chunk,
+                        );
+                        assert!(!capped, "oracle cases stay under the hit cap");
+                        assert_eq!(
+                            (hits, more),
+                            expected,
+                            "bytes={bytes:?} pattern={pattern:?} limit={limit} chunk={chunk}"
+                        );
+                    }
+                }
+            }
+        }
+        // Truncated UTF-8 at EOF discards hits, like read_to_string.
+        let (hits, more, _) = grep_scan_reader(
+            std::io::Cursor::new(b"needle\n\xc3".to_vec()),
+            "f.rs".into(),
+            "needle".into(),
+            50,
+            3,
+        );
+        assert!(hits.is_empty() && !more);
+    }
+
+    #[test]
+    fn grep_streaming_scan_caps_retained_hit_bytes() {
+        // 5,000 matching lines, huge limit: retained hits must stop
+        // at the byte cap (plus at most one hit), and say so.
+        let body = "needle xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx\n".repeat(5_000);
+        let (hits, more, capped) = grep_scan_reader(
+            std::io::Cursor::new(body.into_bytes()),
+            "f.rs".into(),
+            "needle".into(),
+            usize::MAX,
+            GREP_SCAN_CHUNK_BYTES,
+        );
+        assert!(more && capped);
+        let retained: usize = hits.iter().map(|h| h.len()).sum();
+        assert!(
+            retained <= GREP_SCAN_HIT_BYTES_CAP + 256,
+            "retained={retained} hits={}",
+            hits.len()
+        );
+        assert!(hits.len() < 5_000);
+    }
+
+    /// Direct per-file scan cost, sequential (no dispatch/concurrency):
+    /// absent needle in many small files vs few near-cap large files vs
+    /// one huge single line. This is the shape a streaming/bounded scan
+    /// must not regress. Run:
+    /// cargo test --release -p kunai-core grep_scan_bench -- --ignored --nocapture --test-threads=1
+    #[test]
+    #[ignore]
+    fn grep_scan_bench() {
+        let tmp = tempfile::tempdir().unwrap();
+        let small_body = "fn example() { let x = compute_something(42); }\n".repeat(80);
+        let mut small = Vec::new();
+        for f in 0..2_000 {
+            let p = tmp.path().join(format!("s{f}.rs"));
+            std::fs::write(&p, &small_body).unwrap();
+            small.push(p);
+        }
+        let large_body = "fn example() { let x = compute_something(42); }\n".repeat(19_000);
+        let mut large = Vec::new();
+        for f in 0..32 {
+            let p = tmp.path().join(format!("l{f}.rs"));
+            std::fs::write(&p, &large_body).unwrap();
+            large.push(p);
+        }
+        let mut large_hit = Vec::new();
+        for f in 0..32 {
+            let p = tmp.path().join(format!("h{f}.rs"));
+            std::fs::write(&p, format!("{large_body}let needle = 1;\n")).unwrap();
+            large_hit.push(p);
+        }
+        let huge_line = tmp.path().join("huge.rs");
+        std::fs::write(&huge_line, format!("{} needle\n", "x".repeat(950_000))).unwrap();
+
+        let huge_files = vec![huge_line; 32];
+        // Interleave the old whole-file scan and the streaming scan,
+        // alternating order per trial, so VM contention hits both.
+        let run_old = |files: &[std::path::PathBuf], pattern: &str| -> usize {
+            let mut hits = 0usize;
+            for p in files {
+                let Ok(text) = std::fs::read_to_string(p) else {
+                    continue;
+                };
+                if !text.contains(pattern) {
+                    continue;
+                }
+                for line in text.lines() {
+                    if line.contains(pattern) {
+                        hits += 1;
+                        if hits >= 50 * files.len() {
+                            break;
+                        }
+                    }
+                }
+            }
+            hits
+        };
+        let run_new = |files: &[std::path::PathBuf], pattern: &str| -> usize {
+            let mut hits = 0usize;
+            for p in files {
+                let (h, _, _) = grep_scan_file(p.clone(), "f.rs".into(), pattern.into(), 50);
+                hits += h.len();
+            }
+            hits
+        };
+        for trial in 0..7 {
+            for (label, files, pattern) in [
+                ("small-absent", &small, "needle_absent_xyz"),
+                ("large-absent", &large, "needle_absent_xyz"),
+                ("large-hit-end", &large_hit, "needle"),
+                ("huge-line-hit", &huge_files, "needle"),
+            ] {
+                let order: [&str; 2] = if trial % 2 == 0 {
+                    ["whole", "stream"]
+                } else {
+                    ["stream", "whole"]
+                };
+                for mode in order {
+                    let t0 = std::time::Instant::now();
+                    let hits = if mode == "whole" {
+                        run_old(files, pattern)
+                    } else {
+                        run_new(files, pattern)
+                    };
+                    println!(
+                        "trial {trial} {label} {mode}: {:.1}ms hits={hits}",
+                        t0.elapsed().as_secs_f64() * 1e3
+                    );
+                }
+            }
+        }
     }
 
     /// 2,000 source files (~4 KB each, needle in 5) plus a target/ tree of

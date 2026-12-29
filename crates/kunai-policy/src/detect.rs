@@ -19,7 +19,6 @@
 //!   to fire while any action is `Pending` or `Running` (see `Kernel`), so a
 //!   run can never end with unresolved work in flight.
 
-
 use crate::action_fingerprint;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -64,8 +63,21 @@ pub struct ActionRecord {
 #[cfg_attr(feature = "journal", derive(serde::Serialize, serde::Deserialize))]
 pub struct Scheduler {
     actions: Vec<ActionRecord>,
-    /// (fingerprint, times admitted). Linear-scan map: sets are tiny.
+    /// (fingerprint, times admitted), kept sorted by fingerprint so loop
+    /// detection is a binary search, not a scan that grows with the number
+    /// of distinct actions in the session. Inserting a new fingerprint
+    /// shifts the tail (a memmove); repeat admissions only increment.
     seen: Vec<(u64, u32)>,
+    /// Cached count of open (Running/AwaitingApproval) actions, maintained
+    /// by `insert`/`set_status` so `open_count` is O(1). The kernel asks
+    /// for it on every event; rescanning the whole ledger each time made
+    /// decision latency grow linearly with session length.
+    open: u32,
+    /// Largest id ever inserted (actions are never removed). A lookup for
+    /// a larger id is certainly absent — the common case, since drivers
+    /// allocate ids monotonically — so duplicate checks on fresh proposals
+    /// are O(1) instead of a full ledger scan.
+    max_id: u64,
 }
 
 impl Scheduler {
@@ -73,6 +85,8 @@ impl Scheduler {
         Self {
             actions: Vec::new(),
             seen: Vec::new(),
+            open: 0,
+            max_id: 0,
         }
     }
 
@@ -80,26 +94,37 @@ impl Scheduler {
         &self.actions
     }
 
-    pub fn find(&self, id: u64) -> Option<&ActionRecord> {
+    /// Index of `id` in the ledger, scanning newest-first: outcomes and
+    /// status updates almost always name a recent action, so the common
+    /// case touches O(1) records regardless of ledger size. Worst case
+    /// (old or absent id at or below `max_id`) remains a full scan.
+    fn index_of(&self, id: u64) -> Option<usize> {
+        if !self.actions.is_empty() && id > self.max_id {
+            return None;
+        }
         let mut i = 0;
         while i < self.actions.len() {
-            if self.actions[i].id == id {
-                return self.actions.get(i);
+            let idx = self.actions.len() - 1 - i;
+            if self.actions[idx].id == id {
+                return Some(idx);
             }
             i += 1;
         }
         None
     }
 
-    fn find_mut(&mut self, id: u64) -> Option<&mut ActionRecord> {
-        let mut i = 0;
-        while i < self.actions.len() {
-            if self.actions[i].id == id {
-                return self.actions.get_mut(i);
-            }
-            i += 1;
+    pub fn find(&self, id: u64) -> Option<&ActionRecord> {
+        match self.index_of(id) {
+            Some(idx) => self.actions.get(idx),
+            None => None,
         }
-        None
+    }
+
+    fn find_mut(&mut self, id: u64) -> Option<&mut ActionRecord> {
+        match self.index_of(id) {
+            Some(idx) => self.actions.get_mut(idx),
+            None => None,
+        }
     }
 
     pub fn contains(&self, id: u64) -> bool {
@@ -140,16 +165,31 @@ impl Scheduler {
         }
     }
 
+    /// Position of `fingerprint` in the sorted `seen` table, or the
+    /// position where it would be inserted to keep the table sorted.
+    fn seen_pos(&self, fingerprint: u64) -> (usize, bool) {
+        let mut lo = 0usize;
+        let mut hi = self.seen.len();
+        while lo < hi {
+            let mid = lo + (hi - lo) / 2;
+            if self.seen[mid].0 < fingerprint {
+                lo = mid + 1;
+            } else {
+                hi = mid;
+            }
+        }
+        let found = lo < self.seen.len() && self.seen[lo].0 == fingerprint;
+        (lo, found)
+    }
+
     /// How many times this fingerprint has been admitted so far.
     pub fn seen_count(&self, fingerprint: u64) -> u32 {
-        let mut i = 0;
-        while i < self.seen.len() {
-            if self.seen[i].0 == fingerprint {
-                return self.seen[i].1;
-            }
-            i += 1;
+        let (pos, found) = self.seen_pos(fingerprint);
+        if found {
+            self.seen[pos].1
+        } else {
+            0
         }
-        0
     }
 
     /// Register a fresh proposal. Returns `false` on duplicate id.
@@ -157,26 +197,40 @@ impl Scheduler {
         if self.contains(record.id) {
             return false;
         }
+        if record.id > self.max_id {
+            self.max_id = record.id;
+        }
+        if record.status.is_open() {
+            self.open = self.open.saturating_add(1);
+        }
         self.actions.push(record);
         true
     }
 
     /// Count an admission toward loop detection.
     pub fn note_admission(&mut self, fingerprint: u64) {
-        let mut i = 0;
-        while i < self.seen.len() {
-            if self.seen[i].0 == fingerprint {
-                self.seen[i].1 = self.seen[i].1.saturating_add(1);
-                return;
-            }
-            i += 1;
+        let (pos, found) = self.seen_pos(fingerprint);
+        if found {
+            self.seen[pos].1 = self.seen[pos].1.saturating_add(1);
+        } else {
+            self.seen.insert(pos, (fingerprint, 1));
         }
-        self.seen.push((fingerprint, 1));
     }
 
     pub fn set_status(&mut self, id: u64, status: ActionStatus) {
+        // Read the old status first so the cached open count stays exact
+        // across every transition, including open -> open.
+        let was_open = match self.find(id) {
+            Some(rec) => rec.status.is_open(),
+            None => return,
+        };
         if let Some(rec) = self.find_mut(id) {
             rec.status = status;
+        }
+        if was_open && !status.is_open() {
+            self.open = self.open.saturating_sub(1);
+        } else if !was_open && status.is_open() {
+            self.open = self.open.saturating_add(1);
         }
     }
 
@@ -191,15 +245,7 @@ impl Scheduler {
     }
 
     pub fn open_count(&self) -> u32 {
-        let mut n = 0u32;
-        let mut i = 0;
-        while i < self.actions.len() {
-            if self.actions[i].status.is_open() {
-                n = n.saturating_add(1);
-            }
-            i += 1;
-        }
-        n
+        self.open
     }
 
     /// Fingerprint helper re-exported for callers building records.
@@ -255,6 +301,49 @@ mod tests {
     }
 
     #[test]
+    fn open_count_tracks_every_transition() {
+        let mut s = Scheduler::new();
+        assert_eq!(s.open_count(), 0);
+        s.insert(rec(1, "read_file", 10)); // Running: open
+        let mut denied = rec(2, "bash", 20);
+        denied.status = ActionStatus::Denied;
+        s.insert(denied); // terminal on insert: not open
+        assert_eq!(s.open_count(), 1);
+        // Open -> open keeps the count.
+        s.set_status(1, ActionStatus::AwaitingApproval);
+        assert_eq!(s.open_count(), 1);
+        // Open -> terminal decrements; repeating it does not go negative.
+        s.set_status(1, ActionStatus::CompletedOk);
+        s.set_status(1, ActionStatus::CompletedOk);
+        assert_eq!(s.open_count(), 0);
+        // Terminal -> open (retry re-admission shape) increments.
+        s.set_status(1, ActionStatus::Running);
+        assert_eq!(s.open_count(), 1);
+        // Unknown id is a no-op.
+        s.set_status(99, ActionStatus::CompletedOk);
+        assert_eq!(s.open_count(), 1);
+    }
+
+    #[test]
+    fn lookups_exact_for_out_of_order_and_absent_ids() {
+        let mut s = Scheduler::new();
+        for id in [50u64, 3, 900, 17] {
+            assert!(s.insert(rec(id, "read_file", id)));
+        }
+        for id in [50u64, 3, 900, 17] {
+            assert!(s.contains(id));
+            assert_eq!(s.status_of(id), Some(ActionStatus::Running));
+        }
+        // Absent below max_id (full scan) and above it (early exit).
+        assert!(!s.contains(4));
+        assert!(!s.contains(901));
+        assert_eq!(s.status_of(901), None);
+        // Duplicate of the largest id still rejected.
+        assert!(!s.insert(rec(900, "read_file", 900)));
+        assert_eq!(s.open_count(), 4);
+    }
+
+    #[test]
     fn loop_counts_admissions() {
         let mut s = Scheduler::new();
         assert_eq!(s.seen_count(42), 0);
@@ -264,5 +353,33 @@ mod tests {
         s.note_admission(7);
         assert_eq!(s.seen_count(7), 1);
         assert_eq!(s.seen_count(42), 2);
+    }
+
+    #[test]
+    fn seen_counts_exact_over_many_fingerprints() {
+        // Deterministic pseudo-random fingerprints admitted in scrambled
+        // order, checked against a naive count kept alongside.
+        let mut s = Scheduler::new();
+        let mut oracle: Vec<(u64, u32)> = Vec::new();
+        let mut x: u64 = 0x9e37_79b9_7f4a_7c15;
+        for _ in 0..2_000 {
+            x ^= x << 13;
+            x ^= x >> 7;
+            x ^= x << 17;
+            let fp = x % 300;
+            s.note_admission(fp);
+            match oracle.iter_mut().find(|(f, _)| *f == fp) {
+                Some(e) => e.1 += 1,
+                None => oracle.push((fp, 1)),
+            }
+        }
+        for fp in 0..320u64 {
+            let want = oracle
+                .iter()
+                .find(|(f, _)| *f == fp)
+                .map(|e| e.1)
+                .unwrap_or(0);
+            assert_eq!(s.seen_count(fp), want, "fp {fp}");
+        }
     }
 }

@@ -11,6 +11,7 @@
 //! All providers retry transient failures (network errors, 429, 5xx) with
 //! exponential backoff, so an unattended loop survives flaky endpoints.
 
+use std::borrow::Cow;
 use std::sync::Mutex;
 use std::time::Duration;
 
@@ -113,6 +114,145 @@ where
     Err(last.expect("at least one attempt"))
 }
 
+// ------------------------------------------------------- request bodies --
+//
+// Every provider call re-sends the whole conversation history, so building
+// the request body is O(history) per turn. These builders serialize
+// borrowed views of the history exactly once. The previous construction
+// (`json!({ "messages": messages, .. })`, `anthropic_messages`) first
+// deep-cloned every message string into a `serde_json::Value` tree and
+// then serialized that tree again in reqwest — two full passes over the
+// history plus one allocation per string field, per call. Wire format is
+// unchanged (see `request_bodies_match_legacy_wire_format` test and
+// `tests/context_cost.rs` bench).
+
+#[derive(serde::Serialize)]
+struct OpenAiRequest<'a> {
+    model: &'a str,
+    messages: &'a [Message],
+    tools: &'a [Value],
+    tool_choice: &'a str,
+}
+
+/// Serialize an OpenAI Chat Completions request body without cloning the
+/// history into an intermediate `Value` tree.
+pub fn openai_request_body(model: &str, messages: &[Message], tools: &[Value]) -> Result<Vec<u8>> {
+    Ok(serde_json::to_vec(&OpenAiRequest {
+        model,
+        messages,
+        tools,
+        tool_choice: "auto",
+    })?)
+}
+
+#[derive(serde::Serialize)]
+struct AnthropicRequest<'a> {
+    model: &'a str,
+    max_tokens: u32,
+    system: Cow<'a, str>,
+    messages: Vec<AnthropicMessage<'a>>,
+    tools: Vec<AnthropicTool<'a>>,
+}
+
+#[derive(serde::Serialize)]
+struct AnthropicMessage<'a> {
+    role: &'a str,
+    content: AnthropicContent<'a>,
+}
+
+#[derive(serde::Serialize)]
+#[serde(untagged)]
+enum AnthropicContent<'a> {
+    Text(&'a str),
+    Blocks(Vec<AnthropicBlock<'a>>),
+}
+
+#[derive(serde::Serialize)]
+#[serde(tag = "type", rename_all = "snake_case")]
+enum AnthropicBlock<'a> {
+    Text { text: &'a str },
+    ToolResult { tool_use_id: &'a Option<String>, content: &'a str },
+    ToolUse { id: &'a Value, name: &'a Value, input: Value },
+}
+
+#[derive(serde::Serialize)]
+struct AnthropicTool<'a> {
+    name: &'a Value,
+    description: &'a Value,
+    input_schema: &'a Value,
+}
+
+/// Serialize an Anthropic Messages request body without cloning the
+/// history into an intermediate `Value` tree. Same conversion as
+/// [`anthropic_messages`] (system extracted, tool results/calls as
+/// blocks), but content strings are borrowed; only each tool call's
+/// `input` object is materialised, as before, because the API wants the
+/// arguments as JSON rather than a string.
+pub fn anthropic_request_body(
+    model: &str,
+    messages: &[Message],
+    tools: &[Value],
+) -> Result<Vec<u8>> {
+    let systems: Vec<&str> = messages
+        .iter()
+        .filter(|m| m.role == "system")
+        .map(|m| m.content.as_str())
+        .collect();
+    let system: Cow<'_, str> = match systems.as_slice() {
+        [] => Cow::Borrowed(""),
+        [only] => Cow::Borrowed(only),
+        many => Cow::Owned(many.join("\n")),
+    };
+    let messages: Vec<AnthropicMessage<'_>> = messages
+        .iter()
+        .filter(|m| m.role != "system")
+        .map(|m| match m.role.as_str() {
+            "tool" => AnthropicMessage {
+                role: "user",
+                content: AnthropicContent::Blocks(vec![AnthropicBlock::ToolResult {
+                    tool_use_id: &m.tool_call_id,
+                    content: &m.content,
+                }]),
+            },
+            "assistant" => {
+                let mut blocks = Vec::new();
+                if !m.content.is_empty() {
+                    blocks.push(AnthropicBlock::Text { text: &m.content });
+                }
+                if let Some(calls) = m.tool_calls.as_ref().and_then(Value::as_array) {
+                    for c in calls {
+                        let input: Value =
+                            serde_json::from_str(c["function"]["arguments"].as_str().unwrap_or("{}"))
+                                .unwrap_or_else(|_| json!({}));
+                        blocks.push(AnthropicBlock::ToolUse {
+                            id: &c["id"],
+                            name: &c["function"]["name"],
+                            input,
+                        });
+                    }
+                }
+                AnthropicMessage { role: "assistant", content: AnthropicContent::Blocks(blocks) }
+            }
+            role => AnthropicMessage { role, content: AnthropicContent::Text(&m.content) },
+        })
+        .collect();
+    let tools: Vec<AnthropicTool<'_>> = tools
+        .iter()
+        .map(|t| AnthropicTool {
+            name: &t["function"]["name"],
+            description: &t["function"]["description"],
+            input_schema: &t["function"]["parameters"],
+        })
+        .collect();
+    Ok(serde_json::to_vec(&AnthropicRequest {
+        model,
+        max_tokens: 8192,
+        system,
+        messages,
+        tools,
+    })?)
+}
+
 // ---------------------------------------------------------------- OpenAI --
 
 pub struct OpenAiProvider {
@@ -146,21 +286,17 @@ impl Provider for OpenAiProvider {
     }
 
     async fn complete(&self, messages: &[Message], tools: &[Value]) -> Result<Reply> {
-        let body = json!({
-            "model": self.model,
-            "messages": messages,
-            "tools": tools,
-            "tool_choice": "auto",
-        });
+        let body = openai_request_body(&self.model, messages, tools)?;
         if std::env::var_os("KUNAI_DEBUG").is_some() {
-            eprintln!("[kunai debug] openai request: {body}");
+            eprintln!("[kunai debug] openai request: {}", String::from_utf8_lossy(&body));
         }
         with_retries(4, || async {
             let resp = match self
                 .client
                 .post(format!("{}/chat/completions", self.base_url))
                 .bearer_auth(&self.api_key)
-                .json(&body)
+                .header(reqwest::header::CONTENT_TYPE, "application/json")
+                .body(body.clone())
                 .send()
                 .await
             {
@@ -286,37 +422,15 @@ impl Provider for AnthropicProvider {
     }
 
     async fn complete(&self, messages: &[Message], tools: &[Value]) -> Result<Reply> {
-        let system: String = messages
-            .iter()
-            .filter(|m| m.role == "system")
-            .map(|m| m.content.as_str())
-            .collect::<Vec<_>>()
-            .join("\n");
-        let anthropic_msgs = anthropic_messages(messages);
-        let anthropic_tools: Vec<Value> = tools
-            .iter()
-            .map(|t| {
-                json!({
-                    "name": t["function"]["name"],
-                    "description": t["function"]["description"],
-                    "input_schema": t["function"]["parameters"],
-                })
-            })
-            .collect();
-        let body = json!({
-            "model": self.model,
-            "max_tokens": 8192,
-            "system": system,
-            "messages": anthropic_msgs,
-            "tools": anthropic_tools,
-        });
+        let body = anthropic_request_body(&self.model, messages, tools)?;
         with_retries(4, || async {
             let resp = match self
                 .client
                 .post(format!("{}/v1/messages", self.base_url))
                 .header("x-api-key", &self.api_key)
                 .header("anthropic-version", "2023-06-01")
-                .json(&body)
+                .header(reqwest::header::CONTENT_TYPE, "application/json")
+                .body(body.clone())
                 .send()
                 .await
             {
@@ -548,5 +662,65 @@ mod tests {
         let result = &out[2];
         assert_eq!(result["content"][0]["type"], "tool_result");
         assert_eq!(result["content"][0]["tool_use_id"], "t1");
+    }
+
+    /// The borrowed-serialization request builders must produce exactly
+    /// the wire payload the old `json!`/`anthropic_messages` construction
+    /// produced (parsed-value equality; key order may differ), including
+    /// edge cases: multiple system messages, empty assistant content,
+    /// invalid tool-call arguments, a tool result with no id, and a tool
+    /// schema missing fields.
+    #[test]
+    fn request_bodies_match_legacy_wire_format() {
+        let msgs = vec![
+            Message::system("sys one"),
+            Message::system("sys two"),
+            Message::user("do it"),
+            Message::assistant_tools(
+                "working",
+                json!([{"id": "t1", "type": "function",
+                    "function": {"name": "read_file", "arguments": "{\"path\":\"a\"}"}},
+                       {"id": "t2", "type": "function",
+                    "function": {"name": "grep", "arguments": "not json"}}]),
+            ),
+            Message::tool("t1", "read_file", "contents here"),
+            Message { role: "tool".into(), content: "orphan".into(), tool_call_id: None, tool_calls: None },
+            Message::assistant(""),
+            Message::assistant("final answer"),
+        ];
+        let tools = vec![
+            json!({"type": "function", "function": {"name": "read_file",
+                "description": "read", "parameters": {"type": "object"}}}),
+            json!({"type": "function", "function": {"name": "bare"}}),
+        ];
+
+        let legacy_openai = json!({
+            "model": "m", "messages": msgs, "tools": tools, "tool_choice": "auto",
+        });
+        let current_openai: Value =
+            serde_json::from_slice(&openai_request_body("m", &msgs, &tools).unwrap()).unwrap();
+        assert_eq!(current_openai, legacy_openai);
+
+        let legacy_anthropic = json!({
+            "model": "m",
+            "max_tokens": 8192,
+            "system": "sys one\nsys two",
+            "messages": anthropic_messages(&msgs),
+            "tools": tools.iter().map(|t| json!({
+                "name": t["function"]["name"],
+                "description": t["function"]["description"],
+                "input_schema": t["function"]["parameters"],
+            })).collect::<Vec<_>>(),
+        });
+        let current_anthropic: Value =
+            serde_json::from_slice(&anthropic_request_body("m", &msgs, &tools).unwrap()).unwrap();
+        assert_eq!(current_anthropic, legacy_anthropic);
+
+        // No system message at all: legacy sent `"system": ""`.
+        let bare = vec![Message::user("hi")];
+        let body: Value =
+            serde_json::from_slice(&anthropic_request_body("m", &bare, &[]).unwrap()).unwrap();
+        assert_eq!(body["system"], json!(""));
+        assert_eq!(body["messages"], json!([{"role": "user", "content": "hi"}]));
     }
 }

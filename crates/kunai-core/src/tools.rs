@@ -77,6 +77,78 @@ pub async fn dispatch(ctx: &ToolCtx<'_>, name: &str, args: &Value) -> Result<Str
     anyhow::bail!("unknown tool: {name}")
 }
 
+/// Read lines `offset..offset + limit` (1-based `offset`) from `path`,
+/// streaming through a buffered reader instead of loading the whole
+/// file. Peak memory is the output plus one line buffer (reused, so
+/// its capacity is the longest line skipped or taken) plus the
+/// reader's buffer — independent of file size, which matters when
+/// the agent runs on a memory-budgeted device and asks for a small
+/// window of a large file. A single huge line is still unbounded.
+///
+/// Output is byte-identical to the previous whole-file version
+/// (`read_to_string`, `lines()`, skip/take, join, `\n[truncated]`
+/// marker), including `limit = 0`, offset past end of file, a
+/// trailing newline not creating a final empty line, and `\r\n`
+/// endings. One behaviour change: invalid UTF-8 after the window
+/// (including in the first line past it) no longer fails the read,
+/// because those bytes are never decoded — the truncation check
+/// only peeks whether any byte remains. Invalid UTF-8 in skipped
+/// or taken lines still errors, as before.
+async fn read_file_window(path: &std::path::Path, offset: usize, limit: usize) -> Result<String> {
+    // Synchronous buffered reading on the blocking pool, like
+    // `grep_scan_file`: per-line async reads would pay a blocking-pool
+    // round trip every time the reader buffer refills.
+    let path = path.to_path_buf();
+    tokio::task::spawn_blocking(move || read_file_window_blocking(&path, offset, limit)).await?
+}
+
+fn read_file_window_blocking(path: &std::path::Path, offset: usize, limit: usize) -> Result<String> {
+    use std::io::{BufRead, BufReader};
+
+    let file = std::fs::File::open(path)?;
+    let mut reader = BufReader::new(file);
+    let mut line = String::new();
+
+    // Skip `offset - 1` lines. EOF here means the window starts
+    // past the last line: empty output, no truncation marker.
+    for _ in 0..offset.saturating_sub(1) {
+        line.clear();
+        if reader.read_line(&mut line)? == 0 {
+            return Ok(String::new());
+        }
+    }
+
+    let mut out = String::new();
+    let mut taken = 0usize;
+    while taken < limit {
+        line.clear();
+        if reader.read_line(&mut line)? == 0 {
+            break; // EOF inside the window: complete, not truncated.
+        }
+        // Match `str::lines`: strip a trailing `\n`, and a `\r`
+        // only when it preceded that `\n`.
+        if line.ends_with('\n') {
+            line.pop();
+            if line.ends_with('\r') {
+                line.pop();
+            }
+        }
+        if taken > 0 {
+            out.push('\n');
+        }
+        out.push_str(&line);
+        taken += 1;
+    }
+
+    // Truncated iff a further line exists. Any remaining byte is
+    // part of one (a lone `\n` is an empty line), so peek without
+    // decoding or allocating the line. When EOF ended the take
+    // loop the buffer is empty and this is false, as required.
+    if taken == limit && !reader.fill_buf()?.is_empty() {
+        out.push_str("\n[truncated]");
+    }
+    Ok(out)
+}
 struct ReadFile;
 #[async_trait]
 impl Tool for ReadFile {
@@ -99,22 +171,9 @@ impl Tool for ReadFile {
     }
     async fn run(&self, ctx: &ToolCtx, args: &Value) -> Result<String> {
         let path = ctx.ws.resolve_existing(arg(args, "path")?)?;
-        let text = tokio::fs::read_to_string(&path).await?;
-        let lines: Vec<&str> = text.lines().collect();
         let offset = args["offset"].as_u64().unwrap_or(1).max(1) as usize;
         let limit = args["limit"].as_u64().unwrap_or(2000) as usize;
-        let slice = lines
-            .iter()
-            .skip(offset - 1)
-            .take(limit)
-            .copied()
-            .collect::<Vec<_>>()
-            .join("\n");
-        let truncated = lines.len() > offset - 1 + limit;
-        Ok(format!(
-            "{slice}{}",
-            if truncated { "\n[truncated]" } else { "" }
-        ))
+        read_file_window(&path, offset, limit).await
     }
 }
 
@@ -533,6 +592,146 @@ mod tests {
 
     fn ctx(ws: &Workspace) -> ToolCtx<'_> {
         ToolCtx { ws, allow_bash: false, bash_timeout_secs: 5 }
+    }
+
+    /// The pre-streaming whole-file implementation, kept as the
+    /// equivalence oracle (and A/B bench baseline).
+    fn read_file_window_old(text: &str, offset: usize, limit: usize) -> String {
+        let lines: Vec<&str> = text.lines().collect();
+        let slice = lines
+            .iter()
+            .skip(offset - 1)
+            .take(limit)
+            .copied()
+            .collect::<Vec<_>>()
+            .join("\n");
+        let truncated = lines.len() > offset - 1 + limit;
+        format!("{slice}{}", if truncated { "\n[truncated]" } else { "" })
+    }
+
+    #[tokio::test]
+    async fn read_file_window_matches_whole_file_oracle() {
+        let contents = [
+            "",
+            "a",
+            "a\n",
+            "a\nb\nc",
+            "a\nb\nc\n",
+            "a\n\nc\n",
+            "\n",
+            "\n\n",
+            "a\r\nb\r\n",
+            "a\r\nb",
+            "a\rb\n",
+            "a\r",
+            "\r\n",
+            "one\ntwo\nthree\nfour\nfive\n",
+        ];
+        let tmp = tempfile::tempdir().unwrap();
+        let path = tmp.path().join("f.txt");
+        for text in contents {
+            std::fs::write(&path, text).unwrap();
+            for offset in [1usize, 2, 3, 5, 6, 100] {
+                for limit in [0usize, 1, 2, 3, 2000] {
+                    let got = read_file_window(&path, offset, limit).await.unwrap();
+                    let want = read_file_window_old(text, offset, limit);
+                    assert_eq!(got, want, "text={text:?} offset={offset} limit={limit}");
+                }
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn read_file_invalid_utf8_after_window_no_longer_fails() {
+        let tmp = tempfile::tempdir().unwrap();
+        let path = tmp.path().join("f.bin");
+        // Invalid UTF-8 in the first line past the window: the old
+        // whole-file read failed; streaming never decodes it.
+        std::fs::write(&path, b"a\nb\n\xff\xfe\n").unwrap();
+        assert_eq!(
+            read_file_window(&path, 1, 2).await.unwrap(),
+            "a\nb\n[truncated]"
+        );
+        assert_eq!(
+            read_file_window(&path, 1, 1).await.unwrap(),
+            "a\n[truncated]"
+        );
+        // Invalid UTF-8 inside the window (taken or skipped) still errors.
+        assert!(read_file_window(&path, 1, 3).await.is_err());
+        assert!(read_file_window(&path, 3, 1).await.is_err());
+        assert!(read_file_window(&path, 4, 1).await.is_err());
+    }
+
+    #[tokio::test]
+    async fn read_file_tool_defaults_and_window() {
+        let tmp = tempfile::tempdir().unwrap();
+        std::fs::write(tmp.path().join("f.txt"), "one\ntwo\nthree\n").unwrap();
+        let ws = Workspace::new(tmp.path()).unwrap();
+        let out = dispatch(&ctx(&ws), "read_file", &json!({"path": "f.txt"}))
+            .await
+            .unwrap();
+        assert_eq!(out, "one\ntwo\nthree");
+        let out = dispatch(
+            &ctx(&ws),
+            "read_file",
+            &json!({"path": "f.txt", "offset": 2, "limit": 1}),
+        )
+        .await
+        .unwrap();
+        assert_eq!(out, "two\n[truncated]");
+    }
+
+    /// Large file (200,000 lines, ~10 MB): small window at the top
+    /// (offset=1, limit=20 — the Violet Agent shape: peek at a big
+    /// file on a memory-budgeted device), small window deep in the
+    /// file (offset=199,981, limit=20 — must stream past the rest),
+    /// and a full read (limit=200,000). Interleaves the old
+    /// whole-file replica with the streaming version, alternating
+    /// order per trial, so VM contention hits both. Run:
+    /// cargo test --release -p kunai-core read_file_bench -- --ignored --nocapture --test-threads=1
+    #[tokio::test]
+    #[ignore]
+    async fn read_file_bench() {
+        let tmp = tempfile::tempdir().unwrap();
+        let path = tmp.path().join("big.txt");
+        let mut body = String::new();
+        for i in 0..200_000 {
+            body.push_str(&format!("line {i:06} fn example() {{ compute(42) }}\n"));
+        }
+        std::fs::write(&path, &body).unwrap();
+        println!("file bytes: {}", body.len());
+        for (label, offset, limit) in [
+            ("window-top", 1usize, 20usize),
+            ("window-deep", 199_981, 20),
+            ("full", 1, 200_000),
+        ] {
+            // Warm page cache; also assert both agree before timing.
+            let text = std::fs::read_to_string(&path).unwrap();
+            let want = read_file_window_old(&text, offset, limit);
+            let got = read_file_window(&path, offset, limit).await.unwrap();
+            assert_eq!(got, want, "{label}");
+            for trial in 0..9 {
+                let order: [&str; 2] = if trial % 2 == 0 {
+                    ["old", "new"]
+                } else {
+                    ["new", "old"]
+                };
+                for which in order {
+                    let t0 = std::time::Instant::now();
+                    let out = if which == "old" {
+                        let text = std::fs::read_to_string(&path).unwrap();
+                        read_file_window_old(&text, offset, limit)
+                    } else {
+                        read_file_window(&path, offset, limit).await.unwrap()
+                    };
+                    assert_eq!(out.len(), want.len());
+                    println!(
+                        "trial {trial} {label} {which}: {:.3}ms",
+                        t0.elapsed().as_secs_f64() * 1e3
+                    );
+                }
+            }
+        }
     }
 
     #[tokio::test]

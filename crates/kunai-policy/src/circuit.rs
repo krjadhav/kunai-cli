@@ -134,17 +134,6 @@ impl CircuitSet {
         Self { breakers: Vec::new() }
     }
 
-    fn find(&mut self, name: &str) -> Option<&mut Circuit> {
-        let mut i = 0;
-        while i < self.breakers.len() {
-            if self.breakers[i].name == name {
-                return self.breakers.get_mut(i);
-            }
-            i += 1;
-        }
-        None
-    }
-
     pub fn get(&self, name: &str) -> Option<&Circuit> {
         let mut i = 0;
         while i < self.breakers.len() {
@@ -156,32 +145,31 @@ impl CircuitSet {
         None
     }
 
-    fn ensure(&mut self, name: &str) {
-        if self.get(name).is_none() {
-            self.breakers.push(Circuit::new(name));
+    /// Find-or-create in one scan (the previous ensure+find scanned the
+    /// set twice on every admission and outcome).
+    fn ensure(&mut self, name: &str) -> &mut Circuit {
+        let mut i = 0;
+        while i < self.breakers.len() {
+            if self.breakers[i].name == name {
+                return &mut self.breakers[i];
+            }
+            i += 1;
         }
+        self.breakers.push(Circuit::new(name));
+        let last = self.breakers.len() - 1;
+        &mut self.breakers[last]
     }
 
     pub fn may_proceed(&mut self, name: &str, now_ms: u64, config: &CircuitConfig) -> bool {
-        self.ensure(name);
-        match self.find(name) {
-            Some(c) => c.may_proceed(now_ms, config),
-            None => true, // unreachable: ensure just created it
-        }
+        self.ensure(name).may_proceed(now_ms, config)
     }
 
     pub fn record_success(&mut self, name: &str) {
-        self.ensure(name);
-        if let Some(c) = self.find(name) {
-            c.record_success();
-        }
+        self.ensure(name).record_success();
     }
 
     pub fn record_failure(&mut self, name: &str, now_ms: u64, config: &CircuitConfig) {
-        self.ensure(name);
-        if let Some(c) = self.find(name) {
-            c.record_failure(now_ms, config);
-        }
+        self.ensure(name).record_failure(now_ms, config);
     }
 }
 

@@ -513,7 +513,9 @@ impl Kernel {
             );
         }
         // Admit. The effect is the one unavoidable copy of tool/arguments:
-        // the ledger keeps the originals for replay/reconcile.
+        // the ledger keeps the originals while the action is open (retry /
+        // approval / reconcile may re-emit them) and drops the arguments
+        // when it turns terminal; the journal keeps them durably.
         self.scheduler.note_admission(fp);
         let mut effects = Vec::new();
         effects.push(Effect {

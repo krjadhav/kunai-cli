@@ -484,3 +484,133 @@ fn capability_grant_quota_is_rebuilt_by_replay() {
     let rec = k.scheduler().actions().iter().find(|a| a.id == 3).unwrap();
     assert_eq!(rec.status, ActionStatus::Denied);
 }
+
+#[test]
+fn terminal_actions_drop_retained_arguments_open_actions_keep_them() {
+    // Every terminal path releases the payload; every path that can still
+    // re-emit an effect (retry, approval, reconcile) retains it verbatim.
+    let big = "x".repeat(4_096);
+    let retained = |k: &Kernel, id: u64| {
+        k.scheduler()
+            .actions()
+            .iter()
+            .find(|a| a.id == id)
+            .map(|a| (a.status, a.arguments.len(), a.arguments.capacity()))
+            .unwrap()
+    };
+
+    let mut cfg = config();
+    cfg.circuit.failure_threshold = 100;
+    cfg.permissions
+        .require_approval
+        .push("edit_file".to_string());
+    let mut k = Kernel::new(cfg.clone());
+    let mut journal = vec![KernelEvent::Start];
+    k.handle(KernelEvent::Start);
+    let mut drive = |k: &mut Kernel, journal: &mut Vec<KernelEvent>, ev: KernelEvent| {
+        journal.push(ev.clone());
+        k.handle(ev)
+    };
+
+    // CompletedOk: dropped, capacity included.
+    drive(&mut k, &mut journal, propose(1, "write_file", &big));
+    assert_eq!(retained(&k, 1), (ActionStatus::Running, 4_096, 4_096));
+    drive(&mut k, &mut journal, ok(1));
+    assert_eq!(retained(&k, 1), (ActionStatus::CompletedOk, 0, 0));
+
+    // Retry keeps the payload (effect re-emitted verbatim); the terminal
+    // failure after it drops it.
+    drive(&mut k, &mut journal, propose(2, "write_file", &big));
+    let r = drive(&mut k, &mut journal, err(2, "transient connection reset"));
+    assert!(matches!(r.verdict, Some(Verdict::Retry { id: 2, .. })));
+    assert_eq!(r.effects[0].arguments, big);
+    assert_eq!(retained(&k, 2).1, 4_096);
+    drive(&mut k, &mut journal, err(2, "disk quota exceeded"));
+    assert_eq!(retained(&k, 2), (ActionStatus::CompletedErr, 0, 0));
+
+    // Denied at proposal (bash gated off): inserted terminal, dropped.
+    let r = drive(&mut k, &mut journal, propose(3, "bash", &big));
+    assert!(matches!(
+        r.verdict,
+        Some(Verdict::Denied {
+            reason: DenyReason::Permission,
+            ..
+        })
+    ));
+    assert_eq!(retained(&k, 3), (ActionStatus::Denied, 0, 0));
+
+    // AwaitingApproval retains; rejection drops.
+    let r = drive(&mut k, &mut journal, propose(4, "edit_file", &big));
+    let (nonce, fp) = match r.verdict {
+        Some(Verdict::RequireApproval {
+            nonce, fingerprint, ..
+        }) => (nonce, fingerprint),
+        other => panic!("expected RequireApproval, got {other:?}"),
+    };
+    assert_eq!(retained(&k, 4).1, 4_096);
+    drive(
+        &mut k,
+        &mut journal,
+        KernelEvent::DecideApproval {
+            nonce,
+            id: 4,
+            fingerprint: fp,
+            granted: false,
+        },
+    );
+    assert_eq!(retained(&k, 4), (ActionStatus::Denied, 0, 0));
+
+    // Granted approval still emits the full payload.
+    let r = drive(&mut k, &mut journal, propose(5, "edit_file", &big));
+    let (nonce, fp) = match r.verdict {
+        Some(Verdict::RequireApproval {
+            nonce, fingerprint, ..
+        }) => (nonce, fingerprint),
+        other => panic!("expected RequireApproval, got {other:?}"),
+    };
+    let r = drive(
+        &mut k,
+        &mut journal,
+        KernelEvent::DecideApproval {
+            nonce,
+            id: 5,
+            fingerprint: fp,
+            granted: true,
+        },
+    );
+    assert_eq!(r.effects[0].arguments, big);
+    drive(&mut k, &mut journal, ok(5));
+    assert_eq!(retained(&k, 5), (ActionStatus::CompletedOk, 0, 0));
+
+    // Loop detection survives the drop: fingerprint is retained, so the
+    // (max_repeats + 1)-th identical proposal is still rejected even
+    // though every earlier copy of the payload is gone. (Ids 1, 2, 5
+    // admitted write/edit variants; use a fresh identical pair count via
+    // read_file with the same payload.)
+    for id in 10..14 {
+        let r = drive(&mut k, &mut journal, propose(id, "read_file", &big));
+        assert_eq!(r.verdict, Some(Verdict::Approved { id }));
+        drive(&mut k, &mut journal, ok(id));
+        assert_eq!(retained(&k, id).1, 0);
+    }
+    let r = drive(&mut k, &mut journal, propose(14, "read_file", &big));
+    assert!(matches!(
+        r.verdict,
+        Some(Verdict::RejectedLoop {
+            id: 14,
+            seen: 4,
+            ..
+        })
+    ));
+    assert_eq!(retained(&k, 14), (ActionStatus::Denied, 0, 0));
+
+    // Replay from the journal reconstructs the exact (dropped) state,
+    // and reconcile after replay still re-emits open work verbatim.
+    drive(&mut k, &mut journal, propose(20, "write_file", &big));
+    let mut k2 = replay(cfg, &journal);
+    assert_eq!(k, k2, "replayed kernel equals the original");
+    let effects = k2.reconcile();
+    assert_eq!(effects.len(), 1);
+    assert_eq!(effects[0].id, 20);
+    assert_eq!(effects[0].arguments, big);
+}

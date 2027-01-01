@@ -18,6 +18,19 @@
 //! * **Mandatory completion.** Terminal transitions out of the kernel refuse
 //!   to fire while any action is `Pending` or `Running` (see `Kernel`), so a
 //!   run can never end with unresolved work in flight.
+//!
+//! * **Bounded retention.** A record's `arguments` (possibly a whole file
+//!   payload) are dropped the moment the action reaches a terminal status.
+//!   Every consumer of the retained arguments — admission effects, retry
+//!   re-execution, approval admission, `reconcile` — only ever touches
+//!   *open* (`Running`/`AwaitingApproval`) actions, and no kernel
+//!   transition moves a terminal action back to open, so the payload is
+//!   provably dead at that point. Loop detection keeps the fingerprint,
+//!   dependencies keep the status, duplicate checks keep the id, and
+//!   replay re-derives the same dropped state from the journal events
+//!   (which retain the full arguments durably). Ledger memory therefore
+//!   grows with the number of actions, not with the total size of every
+//!   payload ever proposed.
 
 use crate::action_fingerprint;
 
@@ -193,9 +206,14 @@ impl Scheduler {
     }
 
     /// Register a fresh proposal. Returns `false` on duplicate id.
-    pub fn insert(&mut self, record: ActionRecord) -> bool {
+    /// A record inserted already terminal (denied at proposal time) never
+    /// emits an effect, so its arguments are dropped on insert.
+    pub fn insert(&mut self, mut record: ActionRecord) -> bool {
         if self.contains(record.id) {
             return false;
+        }
+        if !record.status.is_open() {
+            record.arguments = String::new();
         }
         if record.id > self.max_id {
             self.max_id = record.id;
@@ -226,6 +244,13 @@ impl Scheduler {
         };
         if let Some(rec) = self.find_mut(id) {
             rec.status = status;
+            if !status.is_open() {
+                // Terminal: no transition re-opens this action and every
+                // arguments consumer (retry, approval, reconcile) only
+                // touches open actions, so release the payload buffer
+                // instead of retaining it for the rest of the run.
+                rec.arguments = String::new();
+            }
         }
         if was_open && !status.is_open() {
             self.open = self.open.saturating_sub(1);
@@ -341,6 +366,43 @@ mod tests {
         // Duplicate of the largest id still rejected.
         assert!(!s.insert(rec(900, "read_file", 900)));
         assert_eq!(s.open_count(), 4);
+    }
+
+    #[test]
+    fn terminal_records_drop_arguments_open_records_keep_them() {
+        let mut s = Scheduler::new();
+        let mut open = rec(1, "write_file", 10);
+        open.arguments = "x".repeat(4_096);
+        assert!(s.insert(open));
+        assert_eq!(s.actions()[0].arguments.capacity(), 4_096);
+        // Open -> open keeps the payload (approval/retry/reconcile).
+        s.set_status(1, ActionStatus::AwaitingApproval);
+        assert_eq!(s.actions()[0].arguments.len(), 4_096);
+        s.set_status(1, ActionStatus::Running);
+        // Every terminal status drops len and capacity.
+        for status in [
+            ActionStatus::CompletedOk,
+            ActionStatus::CompletedErr,
+            ActionStatus::Denied,
+            ActionStatus::UnknownOutcome,
+        ] {
+            let mut r = rec(2, "write_file", 20);
+            r.arguments = "y".repeat(1_024);
+            let mut s2 = Scheduler::new();
+            assert!(s2.insert(r));
+            s2.set_status(2, status);
+            assert_eq!(s2.actions()[0].arguments.len(), 0, "{status:?}");
+            assert_eq!(s2.actions()[0].arguments.capacity(), 0, "{status:?}");
+            // Fingerprint/id/status survive for loop/deps/duplicate checks.
+            assert_eq!(s2.actions()[0].fingerprint, 20);
+            assert_eq!(s2.status_of(2), Some(status));
+        }
+        // Inserted already terminal (denied at proposal): dropped on insert.
+        let mut denied = rec(3, "bash", 30);
+        denied.status = ActionStatus::Denied;
+        denied.arguments = "z".repeat(1_024);
+        assert!(s.insert(denied));
+        assert_eq!(s.actions()[1].arguments.capacity(), 0);
     }
 
     #[test]

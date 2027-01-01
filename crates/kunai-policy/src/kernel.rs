@@ -331,10 +331,12 @@ impl Kernel {
         self.circuits.get(name)
     }
 
-    fn circuit_name(kind: ActionKind, tool: &str) -> String {
+    fn circuit_name<'a>(kind: ActionKind, tool: &'a str) -> &'a str {
+        // Borrowed: allocating a fresh String for the breaker name on
+        // every admission and outcome was pure overhead.
         match kind {
-            ActionKind::Provider => "provider".to_string(),
-            ActionKind::Tool => tool.to_string(),
+            ActionKind::Provider => "provider",
+            ActionKind::Tool => tool,
         }
     }
 
@@ -446,21 +448,34 @@ impl Kernel {
     }
 
     /// Shared admission tail used by `Propose` (after permission) and by a
-    /// granted approval: loop detection, circuit breaker, budget. On success
-    /// the action is marked Running and its execution effect is returned.
-    fn admit(&mut self, rec: &ActionRecord) -> (Verdict, Vec<Effect>) {
-        let id = rec.id;
-        let fp = rec.fingerprint;
+    /// granted approval: loop detection, circuit breaker, budget. Returns
+    /// the verdict, any execution effect, and the ledger status the caller
+    /// must record for the action (Running when admitted, Denied
+    /// otherwise). Returning the status instead of writing it here lets
+    /// `Propose` admit before inserting its record, so the owned
+    /// tool/arguments strings move into the ledger instead of being
+    /// cloned to build the record and cloned again to insert it (the
+    /// effect copy below is the only one that remains).
+    fn admit(
+        &mut self,
+        id: u64,
+        kind: ActionKind,
+        tool: &str,
+        arguments: &str,
+        fp: u64,
+    ) -> (Verdict, Vec<Effect>, ActionStatus) {
         // Unified budget, fail closed: once any resource is exhausted, no
         // further work of any kind is admitted.
         if self.budget_exhausted {
-            self.scheduler.set_status(id, ActionStatus::Denied);
-            return (Verdict::Denied { id, reason: DenyReason::BudgetExhausted }, Vec::new());
+            return (
+                Verdict::Denied { id, reason: DenyReason::BudgetExhausted },
+                Vec::new(),
+                ActionStatus::Denied,
+            );
         }
         // Loop detection.
         let seen = self.scheduler.seen_count(fp);
         if seen.saturating_add(1) > self.config.max_repeats {
-            self.scheduler.set_status(id, ActionStatus::Denied);
             return (
                 Verdict::RejectedLoop {
                     id,
@@ -468,16 +483,20 @@ impl Kernel {
                     seen,
                 },
                 Vec::new(),
+                ActionStatus::Denied,
             );
         }
         // Circuit breaker.
-        let cname = Self::circuit_name(rec.kind, &rec.tool);
-        if !self.circuits.may_proceed(&cname, self.now_ms, &self.config.circuit) {
-            self.scheduler.set_status(id, ActionStatus::Denied);
-            return (Verdict::Denied { id, reason: DenyReason::CircuitOpen }, Vec::new());
+        let cname = Self::circuit_name(kind, tool);
+        if !self.circuits.may_proceed(cname, self.now_ms, &self.config.circuit) {
+            return (
+                Verdict::Denied { id, reason: DenyReason::CircuitOpen },
+                Vec::new(),
+                ActionStatus::Denied,
+            );
         }
         // Budget. One charge point for every admitted action.
-        let charge_ok = match rec.kind {
+        let charge_ok = match kind {
             ActionKind::Provider => {
                 let a = self.budget.charge(Resource::Turns, 1);
                 let b = self.budget.charge(Resource::ProviderRequests, 1);
@@ -486,21 +505,24 @@ impl Kernel {
             ActionKind::Tool => self.budget.charge(Resource::ToolCalls, 1),
         };
         if !charge_ok {
-            self.scheduler.set_status(id, ActionStatus::Denied);
             self.budget_exhausted = true;
-            return (Verdict::Denied { id, reason: DenyReason::BudgetExhausted }, Vec::new());
+            return (
+                Verdict::Denied { id, reason: DenyReason::BudgetExhausted },
+                Vec::new(),
+                ActionStatus::Denied,
+            );
         }
-        // Admit.
+        // Admit. The effect is the one unavoidable copy of tool/arguments:
+        // the ledger keeps the originals for replay/reconcile.
         self.scheduler.note_admission(fp);
-        self.scheduler.set_status(id, ActionStatus::Running);
         let mut effects = Vec::new();
         effects.push(Effect {
             id,
-            kind: rec.kind,
-            tool: rec.tool.clone(),
-            arguments: rec.arguments.clone(),
+            kind,
+            tool: tool.to_string(),
+            arguments: arguments.to_string(),
         });
-        (Verdict::Approved { id }, effects)
+        (Verdict::Approved { id }, effects, ActionStatus::Running)
     }
 
     fn on_propose(
@@ -540,11 +562,11 @@ impl Kernel {
             return resp;
         }
         let fp = Scheduler::fingerprint(&tool, &arguments);
-        let record = ActionRecord {
+        let mut record = ActionRecord {
             id,
             kind,
-            tool: tool.clone(),
-            arguments: arguments.clone(),
+            tool,
+            arguments,
             fingerprint: fp,
             idempotent,
             status: ActionStatus::Running, // refined below
@@ -554,27 +576,25 @@ impl Kernel {
         // gate so a tool outside the grant is refused with a distinct reason
         // an auditor can recognise.
         if let Some(caps) = &self.config.caps {
-            let decision = caps.decide(kind, &tool, self.cap_calls_so_far(&tool));
+            let decision = caps.decide(kind, &record.tool, self.cap_calls_so_far(&record.tool));
             let cap_reason = match decision {
                 CapDecision::Granted => None,
                 CapDecision::NotGranted => Some(DenyReason::CapabilityNotGranted),
                 CapDecision::QuotaExhausted => Some(DenyReason::CapabilityQuotaExhausted),
             };
             if let Some(reason) = cap_reason {
-                let mut rec = record.clone();
-                rec.status = ActionStatus::Denied;
-                let _ = self.scheduler.insert(rec);
+                record.status = ActionStatus::Denied;
+                let _ = self.scheduler.insert(record);
                 resp.verdict = Some(Verdict::Denied { id, reason });
                 resp.open_actions = self.scheduler.open_count();
                 return resp;
             }
         }
         // Permission gate.
-        match self.config.permissions.decide(kind, &tool) {
+        match self.config.permissions.decide(kind, &record.tool) {
             PermDecision::Deny => {
-                let mut rec = record.clone();
-                rec.status = ActionStatus::Denied;
-                let _ = self.scheduler.insert(rec);
+                record.status = ActionStatus::Denied;
+                let _ = self.scheduler.insert(record);
                 resp.verdict = Some(Verdict::Denied {
                     id,
                     reason: DenyReason::Permission,
@@ -583,9 +603,8 @@ impl Kernel {
                 return resp;
             }
             PermDecision::RequireApproval => {
-                let mut rec = record.clone();
-                rec.status = ActionStatus::AwaitingApproval;
-                let _ = self.scheduler.insert(rec);
+                record.status = ActionStatus::AwaitingApproval;
+                let _ = self.scheduler.insert(record);
                 let nonce = self.next_nonce;
                 self.next_nonce = self.next_nonce.saturating_add(1);
                 self.approvals.push(PendingApproval {
@@ -603,15 +622,25 @@ impl Kernel {
             }
             PermDecision::Allow => {}
         }
-        let _ = self.scheduler.insert(record.clone());
-        let (verdict, effects) = self.admit(&record);
+        // Admit before inserting: admit's gates (budget, loop, circuit)
+        // do not consult this action's ledger entry, and the returned
+        // status is what the inserted record carries, so the final state
+        // is identical to insert-then-admit without cloning the record.
+        let (verdict, effects, status) =
+            self.admit(id, kind, &record.tool, &record.arguments, fp);
+        record.status = status;
+        let _ = self.scheduler.insert(record);
         // Caps count admitted tool calls. Approved, Retry, and RejectedLoop
         // all pass through `admit`; only an Approved tool execution emits an
         // Effect carrying the fingerprint, and that is what we count. The
         // Retry path re-emits the same fingerprint but is still a new call
         // from the capability-ledger's point of view.
-        if kind == ActionKind::Tool && !effects.is_empty() {
-            self.cap_record_admission(&tool);
+        // Only maintain the usage ledger when a grant exists to consult
+        // it; with `caps: None` it was written on every admission and
+        // read never. (Config is immutable, so this cannot change a
+        // later decision.)
+        if self.config.caps.is_some() && kind == ActionKind::Tool && !effects.is_empty() {
+            self.cap_record_admission(&effects[0].tool);
         }
         resp.verdict = Some(verdict);
         resp.effects = effects;
@@ -680,7 +709,9 @@ impl Kernel {
             Some(r) => r,
             None => return resp,
         };
-        let (verdict, effects) = self.admit(&rec);
+        let (verdict, effects, status) =
+            self.admit(rec.id, rec.kind, &rec.tool, &rec.arguments, rec.fingerprint);
+        self.scheduler.set_status(id, status);
         resp.verdict = Some(verdict);
         resp.effects = effects;
         resp.open_actions = self.scheduler.open_count();
@@ -706,22 +737,28 @@ impl Kernel {
         if !open {
             return resp;
         }
-        let record = match self.scheduler.record_of(id) {
-            Some(r) => r,
-            None => return resp,
-        };
-        let kind = record.kind;
-        let cname = Self::circuit_name(kind, &record.tool);
         if ok {
+            // Success needs only kind + tool name; cloning the whole
+            // record copied the (possibly file-sized) arguments on every
+            // completed action for nothing.
+            let (kind, is_finish, tool_name) = match self.scheduler.find(id) {
+                Some(r) => (r.kind, r.tool == "finish", r.tool.clone()),
+                None => return resp,
+            };
             self.scheduler.set_status(id, ActionStatus::CompletedOk);
-            self.circuits.record_success(&cname);
-            if record.tool == "finish" {
+            let cname = Self::circuit_name(kind, &tool_name);
+            self.circuits.record_success(cname);
+            if is_finish {
                 self.saw_finish = true;
                 if let Some(s) = summary {
                     self.finish_summary = s;
                 }
             }
         } else {
+            let record = match self.scheduler.record_of(id) {
+                Some(r) => r,
+                None => return resp,
+            };
             let msg = match error {
                 Some(m) => m,
                 None => String::new(),
@@ -767,14 +804,10 @@ impl Kernel {
                 if can_retry {
                     can_retry = self.budget.charge(Resource::Retries, 1);
                 }
-                self.circuits.record_failure(&cname, self.now_ms, &self.config.circuit);
+                self.circuits.record_failure(cname, self.now_ms, &self.config.circuit);
                 if can_retry {
                     self.scheduler.bump_attempts(id);
-                    let fp = match self.scheduler.record_of(id) {
-                        Some(r) => r.fingerprint,
-                        None => 0,
-                    };
-                    self.scheduler.note_admission(fp);
+                    self.scheduler.note_admission(record.fingerprint);
                     let attempt = attempts.saturating_add(1);
                     let mut effects = Vec::new();
                     effects.push(Effect {
@@ -807,7 +840,7 @@ impl Kernel {
             }
             _ => {
                 self.scheduler.set_status(id, ActionStatus::CompletedErr);
-                self.circuits.record_failure(&cname, self.now_ms, &self.config.circuit);
+                self.circuits.record_failure(cname, self.now_ms, &self.config.circuit);
                 if record.kind == ActionKind::Provider {
                     self.provider_failed = true;
                 }

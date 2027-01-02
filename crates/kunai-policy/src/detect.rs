@@ -50,7 +50,14 @@ impl ActionStatus {
 pub struct ActionRecord {
     pub id: u64,
     pub kind: crate::ActionKind,
-    pub tool: String,
+    /// Index into the scheduler's interned tool-name table
+    /// ([`Scheduler::tool_name`]). A session uses a handful of distinct
+    /// tool names but may record thousands of actions; storing an owned
+    /// `String` per record retained one heap allocation per action for a
+    /// name already in the ledger. The id is stable for the life of the
+    /// scheduler and is rebuilt identically by journal replay, which
+    /// re-proposes actions in the original order.
+    pub tool_id: u32,
     pub arguments: String,
     pub fingerprint: u64,
     pub idempotent: bool,
@@ -63,6 +70,9 @@ pub struct ActionRecord {
 #[cfg_attr(feature = "journal", derive(serde::Serialize, serde::Deserialize))]
 pub struct Scheduler {
     actions: Vec<ActionRecord>,
+    /// Interned tool names, in first-proposal order. One entry per
+    /// distinct tool name in the session, however many actions use it.
+    tools: Vec<String>,
     /// (fingerprint, times admitted), kept sorted by fingerprint so loop
     /// detection is a binary search, not a scan that grows with the number
     /// of distinct actions in the session. Inserting a new fingerprint
@@ -84,6 +94,7 @@ impl Scheduler {
     pub fn new() -> Self {
         Self {
             actions: Vec::new(),
+            tools: Vec::new(),
             seen: Vec::new(),
             open: 0,
             max_id: 0,
@@ -92,6 +103,49 @@ impl Scheduler {
 
     pub fn actions(&self) -> &[ActionRecord] {
         &self.actions
+    }
+
+    /// Intern `tool`, returning its stable id. Linear scan over distinct
+    /// names (a handful in practice), same style as the capability and
+    /// permission lists, to stay inside the extraction subset.
+    pub fn intern_tool(&mut self, tool: &str) -> u32 {
+        let mut i = 0;
+        while i < self.tools.len() {
+            if self.tools[i] == tool {
+                return i as u32;
+            }
+            i += 1;
+        }
+        self.tools.push(tool.to_string());
+        (self.tools.len() - 1) as u32
+    }
+
+    /// Name for an interned id. Ids handed out by `intern_tool` always
+    /// resolve; an unknown id yields the empty name rather than panicking
+    /// (the kernel must never panic on ledger state).
+    pub fn tool_name(&self, tool_id: u32) -> &str {
+        match self.tools.get(tool_id as usize) {
+            Some(name) => name,
+            None => "",
+        }
+    }
+
+    /// Distinct tool names interned so far.
+    pub fn interned_tool_count(&self) -> usize {
+        self.tools.len()
+    }
+
+    /// Heap bytes retained by the interned tool names themselves
+    /// (sum of capacities; excludes the table's own slots and allocator
+    /// overhead). Bounded by distinct tools, not by action count.
+    pub fn retained_tool_name_bytes(&self) -> usize {
+        let mut total = 0usize;
+        let mut i = 0;
+        while i < self.tools.len() {
+            total += self.tools[i].capacity();
+            i += 1;
+        }
+        total
     }
 
     /// Index of `id` in the ledger, scanning newest-first: outcomes and
@@ -264,11 +318,11 @@ impl Default for Scheduler {
 mod tests {
     use super::*;
 
-    fn rec(id: u64, tool: &str, fp: u64) -> ActionRecord {
+    fn rec(id: u64, tool_id: u32, fp: u64) -> ActionRecord {
         ActionRecord {
             id,
             kind: crate::ActionKind::Tool,
-            tool: tool.to_string(),
+            tool_id,
             arguments: String::new(),
             fingerprint: fp,
             idempotent: true,
@@ -280,22 +334,22 @@ mod tests {
     #[test]
     fn duplicate_ids_rejected() {
         let mut s = Scheduler::new();
-        assert!(s.insert(rec(1, "read_file", 10)));
-        assert!(!s.insert(rec(1, "read_file", 10)));
+        assert!(s.insert(rec(1, 0, 10)));
+        assert!(!s.insert(rec(1, 0, 10)));
         assert_eq!(s.open_count(), 1);
     }
 
     #[test]
     fn deps_gate_admission() {
         let mut s = Scheduler::new();
-        s.insert(rec(1, "write_file", 10));
+        s.insert(rec(1, 0, 10));
         assert_eq!(s.unmet_deps(&[1]), vec![1]);
         s.set_status(1, ActionStatus::CompletedOk);
         assert!(s.unmet_deps(&[1]).is_empty());
         // Unknown deps are unmet, never silently satisfied.
         assert_eq!(s.unmet_deps(&[99]), vec![99]);
         // A failed dep does not satisfy.
-        s.insert(rec(2, "write_file", 20));
+        s.insert(rec(2, 0, 20));
         s.set_status(2, ActionStatus::CompletedErr);
         assert_eq!(s.unmet_deps(&[2]), vec![2]);
     }
@@ -304,8 +358,8 @@ mod tests {
     fn open_count_tracks_every_transition() {
         let mut s = Scheduler::new();
         assert_eq!(s.open_count(), 0);
-        s.insert(rec(1, "read_file", 10)); // Running: open
-        let mut denied = rec(2, "bash", 20);
+        s.insert(rec(1, 0, 10)); // Running: open
+        let mut denied = rec(2, 1, 20);
         denied.status = ActionStatus::Denied;
         s.insert(denied); // terminal on insert: not open
         assert_eq!(s.open_count(), 1);
@@ -328,7 +382,7 @@ mod tests {
     fn lookups_exact_for_out_of_order_and_absent_ids() {
         let mut s = Scheduler::new();
         for id in [50u64, 3, 900, 17] {
-            assert!(s.insert(rec(id, "read_file", id)));
+            assert!(s.insert(rec(id, 0, id)));
         }
         for id in [50u64, 3, 900, 17] {
             assert!(s.contains(id));
@@ -339,8 +393,32 @@ mod tests {
         assert!(!s.contains(901));
         assert_eq!(s.status_of(901), None);
         // Duplicate of the largest id still rejected.
-        assert!(!s.insert(rec(900, "read_file", 900)));
+        assert!(!s.insert(rec(900, 0, 900)));
         assert_eq!(s.open_count(), 4);
+    }
+
+    #[test]
+    fn tool_names_intern_to_stable_ids() {
+        let mut s = Scheduler::new();
+        let read = s.intern_tool("read_file");
+        let write = s.intern_tool("write_file");
+        // Same name, same id, no second entry; distinct names differ.
+        assert_eq!(s.intern_tool("read_file"), read);
+        assert_ne!(read, write);
+        assert_eq!(s.interned_tool_count(), 2);
+        assert_eq!(s.tool_name(read), "read_file");
+        assert_eq!(s.tool_name(write), "write_file");
+        // Unknown ids resolve to empty, never panic.
+        assert_eq!(s.tool_name(999), "");
+        // Retained name bytes are the two names once, however often used.
+        for _ in 0..1_000 {
+            assert_eq!(s.intern_tool("read_file"), read);
+        }
+        assert_eq!(s.interned_tool_count(), 2);
+        assert_eq!(
+            s.retained_tool_name_bytes(),
+            "read_file".len() + "write_file".len()
+        );
     }
 
     #[test]

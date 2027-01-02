@@ -562,10 +562,15 @@ impl Kernel {
             return resp;
         }
         let fp = Scheduler::fingerprint(&tool, &arguments);
+        // Intern the name: the ledger keeps one copy per distinct tool,
+        // not one heap allocation per action. Every path below inserts
+        // this record, so interning here cannot orphan an entry. The
+        // gates below read the local `tool` string directly.
+        let tool_id = self.scheduler.intern_tool(&tool);
         let mut record = ActionRecord {
             id,
             kind,
-            tool,
+            tool_id,
             arguments,
             fingerprint: fp,
             idempotent,
@@ -576,7 +581,7 @@ impl Kernel {
         // gate so a tool outside the grant is refused with a distinct reason
         // an auditor can recognise.
         if let Some(caps) = &self.config.caps {
-            let decision = caps.decide(kind, &record.tool, self.cap_calls_so_far(&record.tool));
+            let decision = caps.decide(kind, &tool, self.cap_calls_so_far(&tool));
             let cap_reason = match decision {
                 CapDecision::Granted => None,
                 CapDecision::NotGranted => Some(DenyReason::CapabilityNotGranted),
@@ -591,7 +596,7 @@ impl Kernel {
             }
         }
         // Permission gate.
-        match self.config.permissions.decide(kind, &record.tool) {
+        match self.config.permissions.decide(kind, &tool) {
             PermDecision::Deny => {
                 record.status = ActionStatus::Denied;
                 let _ = self.scheduler.insert(record);
@@ -627,7 +632,7 @@ impl Kernel {
         // status is what the inserted record carries, so the final state
         // is identical to insert-then-admit without cloning the record.
         let (verdict, effects, status) =
-            self.admit(id, kind, &record.tool, &record.arguments, fp);
+            self.admit(id, kind, &tool, &record.arguments, fp);
         record.status = status;
         let _ = self.scheduler.insert(record);
         // Caps count admitted tool calls. Approved, Retry, and RejectedLoop
@@ -709,8 +714,9 @@ impl Kernel {
             Some(r) => r,
             None => return resp,
         };
+        let tool_name = self.scheduler.tool_name(rec.tool_id).to_string();
         let (verdict, effects, status) =
-            self.admit(rec.id, rec.kind, &rec.tool, &rec.arguments, rec.fingerprint);
+            self.admit(rec.id, rec.kind, &tool_name, &rec.arguments, rec.fingerprint);
         self.scheduler.set_status(id, status);
         resp.verdict = Some(verdict);
         resp.effects = effects;
@@ -741,10 +747,12 @@ impl Kernel {
             // Success needs only kind + tool name; cloning the whole
             // record copied the (possibly file-sized) arguments on every
             // completed action for nothing.
-            let (kind, is_finish, tool_name) = match self.scheduler.find(id) {
-                Some(r) => (r.kind, r.tool == "finish", r.tool.clone()),
+            let (kind, tool_id) = match self.scheduler.find(id) {
+                Some(r) => (r.kind, r.tool_id),
                 None => return resp,
             };
+            let tool_name = self.scheduler.tool_name(tool_id).to_string();
+            let is_finish = tool_name == "finish";
             self.scheduler.set_status(id, ActionStatus::CompletedOk);
             let cname = Self::circuit_name(kind, &tool_name);
             self.circuits.record_success(cname);
@@ -764,7 +772,8 @@ impl Kernel {
                 None => String::new(),
             };
             let class = classify_tool_error(&msg);
-            let (verdict, effects) = self.resolve_failure(&record, class);
+            let tool_name = self.scheduler.tool_name(record.tool_id).to_string();
+            let (verdict, effects) = self.resolve_failure(&record, &tool_name, class);
             resp.verdict = verdict;
             resp.effects = effects;
         }
@@ -781,10 +790,11 @@ impl Kernel {
     fn resolve_failure(
         &mut self,
         record: &ActionRecord,
+        tool: &str,
         class: FailureClass,
     ) -> (Option<Verdict>, Vec<Effect>) {
         let id = record.id;
-        let cname = Self::circuit_name(record.kind, &record.tool);
+        let cname = Self::circuit_name(record.kind, tool);
         match class {
             FailureClass::Transient | FailureClass::Timeout => {
                 // A retry is a re-admission: it requires the run to be
@@ -813,7 +823,7 @@ impl Kernel {
                     effects.push(Effect {
                         id,
                         kind: record.kind,
-                        tool: record.tool.clone(),
+                        tool: tool.to_string(),
                         arguments: record.arguments.clone(),
                     });
                     (
@@ -907,7 +917,7 @@ impl Kernel {
                     effects.push(Effect {
                         id: rec.id,
                         kind: rec.kind,
-                        tool: rec.tool.clone(),
+                        tool: self.scheduler.tool_name(rec.tool_id).to_string(),
                         arguments: rec.arguments.clone(),
                     });
                 } else {

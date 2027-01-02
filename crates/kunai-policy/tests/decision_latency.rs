@@ -111,3 +111,69 @@ fn decision_latency_vs_argument_size() {
         );
     }
 }
+
+/// Retained ledger bytes for tool names as a session grows: records carry
+/// an interned tool id, so name bytes are bounded by distinct tools, not
+/// by action count. Exact capacities, plus propose+outcome latency on the
+/// same mixed-tool workload.
+#[test]
+#[ignore]
+fn ledger_tool_name_retention() {
+    const TOOLS: [&str; 6] = ["read_file", "write_file", "edit_file", "list_dir", "grep", "bash"];
+    // bash allowed, so every proposal is admitted and completed.
+    let bench_config = || {
+        let mut c = PolicyConfig::for_harness(true, 1_000_000);
+        c.budget.tool_calls = 1_000_000;
+        c.max_repeats = 1_000_000;
+        c
+    };
+    let n = 10_000u64;
+    let mut k = Kernel::new(bench_config());
+    k.handle(KernelEvent::Start);
+    for id in 1..=n {
+        k.handle(KernelEvent::Propose {
+            id,
+            kind: ActionKind::Tool,
+            tool: TOOLS[(id as usize) % 6].to_string(),
+            arguments: format!("{{\"n\":{id}}}"),
+            idempotent: true,
+            deps: Vec::new(),
+        });
+        k.handle(ok(id));
+    }
+    let acts = k.scheduler().actions();
+    println!(
+        "n={} record_size={} records_bytes={} interned_tools={} retained_tool_name_bytes={}",
+        acts.len(),
+        std::mem::size_of::<ActionRecord>(),
+        acts.len() * std::mem::size_of::<ActionRecord>(),
+        k.scheduler().interned_tool_count(),
+        k.scheduler().retained_tool_name_bytes()
+    );
+    let mut samples = Vec::new();
+    for _ in 0..7 {
+        let mut k = Kernel::new(bench_config());
+        k.handle(KernelEvent::Start);
+        let events: Vec<KernelEvent> = (1..=2_000u64)
+            .map(|id| KernelEvent::Propose {
+                id,
+                kind: ActionKind::Tool,
+                tool: TOOLS[(id as usize) % 6].to_string(),
+                arguments: format!("{{\"n\":{id}}}"),
+                idempotent: true,
+                deps: Vec::new(),
+            })
+            .collect();
+        let t = Instant::now();
+        for (i, ev) in events.into_iter().enumerate() {
+            k.handle(ev);
+            k.handle(ok(i as u64 + 1));
+        }
+        samples.push(t.elapsed().as_nanos() as f64 / 2_000.0);
+    }
+    samples.sort_by(|a, b| a.partial_cmp(b).unwrap());
+    println!(
+        "mixed-tool propose+outcome median {:.0} ns/pair (min {:.0}, max {:.0})",
+        samples[3], samples[0], samples[6]
+    );
+}

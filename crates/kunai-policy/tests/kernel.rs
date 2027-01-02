@@ -484,3 +484,52 @@ fn capability_grant_quota_is_rebuilt_by_replay() {
     let rec = k.scheduler().actions().iter().find(|a| a.id == 3).unwrap();
     assert_eq!(rec.status, ActionStatus::Denied);
 }
+
+#[test]
+fn tool_names_interned_once_per_distinct_tool() {
+    // A long session reuses a handful of tool names across thousands of
+    // actions: the ledger must retain each name once, resolve every
+    // record's name exactly, and keep retry/reconcile effects verbatim.
+    let mut cfg = PolicyConfig::for_harness(true, 1_000_000);
+    cfg.budget.tool_calls = 1_000_000;
+    cfg.max_repeats = 1_000_000;
+    cfg.circuit.failure_threshold = 100;
+    let tools = ["read_file", "write_file", "grep"];
+    let mut events = vec![KernelEvent::Start];
+    for id in 1..=300u64 {
+        events.push(propose(id, tools[(id as usize) % 3], &format!("{{\"n\":{id}}}")));
+        events.push(ok(id));
+    }
+    let mut k = Kernel::new(cfg.clone());
+    for ev in &events {
+        k.handle(ev.clone());
+    }
+    assert_eq!(k.scheduler().actions().len(), 300);
+    assert_eq!(k.scheduler().interned_tool_count(), 3);
+    assert_eq!(
+        k.scheduler().retained_tool_name_bytes(),
+        "read_file".len() + "write_file".len() + "grep".len()
+    );
+    for rec in k.scheduler().actions() {
+        assert_eq!(
+            k.scheduler().tool_name(rec.tool_id),
+            tools[(rec.id as usize) % 3],
+            "record {} resolves to its proposed tool",
+            rec.id
+        );
+    }
+    // Replay rebuilds the same intern table and kernel state.
+    assert_eq!(k, replay(cfg, &events));
+    // Retry effect carries the exact tool name through the intern table.
+    k.handle(propose(301, "write_file", "{\"n\":301}"));
+    let r = k.handle(err(301, "transient connection reset"));
+    assert!(matches!(r.verdict, Some(Verdict::Retry { id: 301, .. })));
+    assert_eq!(r.effects.len(), 1);
+    assert_eq!(r.effects[0].tool, "write_file");
+    assert_eq!(r.effects[0].arguments, "{\"n\":301}");
+    // Reconcile re-emits the in-flight idempotent action verbatim.
+    let effects = k.reconcile();
+    assert_eq!(effects.len(), 1);
+    assert_eq!(effects[0].tool, "write_file");
+    assert_eq!(effects[0].arguments, "{\"n\":301}");
+}
